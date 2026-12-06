@@ -3,6 +3,7 @@ import path from 'node:path'
 import Database from 'better-sqlite3'
 import type { Database as DatabaseHandle } from 'better-sqlite3'
 import { createCatalogModels } from './catalog.model.ts'
+import { createDanmakuModel } from './danmaku.model.ts'
 import { createLibFolderModel } from './lib-folder.model.ts'
 import type { AppSettingsRow, PlaybackProgress } from '../types.ts'
 
@@ -39,6 +40,7 @@ export interface DatabaseInfo {
 export interface AniShareDatabase {
   filename: string
   catalog: ReturnType<typeof createCatalogModels>
+  danmaku: ReturnType<typeof createDanmakuModel>
   libFolder: ReturnType<typeof createLibFolderModel>
   listProgress(libraryId?: string): PlaybackProgress[]
   getProgress(itemPath: string, libraryId?: string): PlaybackProgress | null
@@ -60,7 +62,7 @@ export function createDatabase(filename: string, defaultLibraryId = 'bangumi'): 
   if (filename !== ':memory:') fs.mkdirSync(path.dirname(filename), { recursive: true })
   const db: DatabaseHandle = new Database(filename)
   const version = db.pragma('user_version', { simple: true }) as number
-  if (version > 7) { db.close(); throw new Error('数据库版本高于当前程序支持的版本') }
+  if (version > 8) { db.close(); throw new Error('数据库版本高于当前程序支持的版本') }
   db.pragma('journal_mode = WAL')
   db.pragma('busy_timeout = 5000')
   db.pragma('foreign_keys = ON')
@@ -118,6 +120,11 @@ export function createDatabase(filename: string, defaultLibraryId = 'bangumi'): 
       db.exec(fs.readFileSync(new URL('../../db/migrations/007_video_metadata.sql', import.meta.url), 'utf8'))
       db.pragma('user_version = 7')
     }).immediate()
+    if (version < 8) db.transaction(() => {
+      if ((db.pragma('user_version', { simple: true }) as number) >= 8) return
+      db.exec(fs.readFileSync(new URL('../../db/migrations/008_episode_danmaku.sql', import.meta.url), 'utf8'))
+      db.pragma('user_version = 8')
+    }).immediate()
   } catch (error) { db.close(); throw error }
   const progressList = db.prepare(`SELECT ${PROGRESS_COLUMNS} FROM playback_progress ORDER BY at DESC LIMIT 500`)
   const progressLibraryList = db.prepare(`SELECT ${PROGRESS_COLUMNS} FROM playback_progress WHERE library_id = ? ORDER BY at DESC LIMIT 500`)
@@ -155,6 +162,7 @@ export function createDatabase(filename: string, defaultLibraryId = 'bangumi'): 
   return {
     filename,
     catalog: createCatalogModels(db),
+    danmaku: createDanmakuModel(db),
     libFolder: createLibFolderModel(db),
     listProgress: (libraryId?: string) => (libraryId === undefined
       ? progressList.all()

@@ -1,6 +1,8 @@
 import { BaseAgent } from '../base.agent.ts'
 import { createChatTools } from '../tools/chat.tools.ts'
+import { createDanmakuTools } from '../tools/danmaku.tools.ts'
 import { createSearchTools } from '../tools/search.tools.ts'
+import { mustExist } from '../../service/catalog-validation.ts'
 import type { AgentConversationTurn, AgentTool } from '../types.ts'
 import type { CatalogModels } from '../../model/catalog.model.ts'
 import type { AppConfig, Logger } from '../../types.ts'
@@ -77,6 +79,12 @@ export class ChatAgent extends BaseAgent<ChatAgentContext> {
     const tools = createChatTools({
       services: this.#services, models: this.#models, settings: this.#settings, logger: this.#logger,
     })
+    if (this.#services.danmaku) {
+      tools.push(...createDanmakuTools({
+        danmaku: this.#services.danmaku,
+        requireEpisode: (id) => { mustExist(this.#models.videos, { id }, '剧集') },
+      }))
+    }
     // 联网搜索是可选能力：启用且配置了可用密钥时才注册工具；
     // 未配置密钥时模型完全看不到 web_search / web_fetch。
     if (this.#search && this.#searchSettings?.usable()) {

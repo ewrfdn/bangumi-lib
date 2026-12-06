@@ -16,7 +16,9 @@ interface BodyRoute {
 }
 
 /** HTTP envelope and status codes shared by the three catalog CRUD resources. */
-export function registerCrud<T>(app: FastifyInstance, url: string, service: CatalogResource<T>): void {
+export function registerCrud<T>(app: FastifyInstance, url: string, service: CatalogResource<T>,
+  remove: (id: string) => ReturnType<CatalogResource<T>['remove']> | Promise<ReturnType<CatalogResource<T>['remove']>> = service.remove,
+): void {
   app.get<QueryRoute>(url, async (request: FastifyRequest<QueryRoute>): Promise<unknown> => service.list(request.query))
   app.get<IdRoute>(`${url}/:id`, async (request: FastifyRequest<IdRoute>): Promise<unknown> => ({ item: service.get(request.params.id) }))
   app.post<BodyRoute>(url, async (request: FastifyRequest<BodyRoute>, reply: FastifyReply): Promise<FastifyReply> => {
@@ -26,5 +28,5 @@ export function registerCrud<T>(app: FastifyInstance, url: string, service: Cata
   app.patch<IdBodyRoute>(`${url}/:id`, async (request: FastifyRequest<IdBodyRoute>): Promise<unknown> => ({
     item: service.update(request.params.id, request.body),
   }))
-  app.delete<IdRoute>(`${url}/:id`, async (request: FastifyRequest<IdRoute>): Promise<unknown> => service.remove(request.params.id))
+  app.delete<IdRoute>(`${url}/:id`, async (request: FastifyRequest<IdRoute>): Promise<unknown> => remove(request.params.id))
 }

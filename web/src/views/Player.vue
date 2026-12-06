@@ -3,7 +3,8 @@ import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch 
 import { useRouter } from 'vue-router'
 import Hls from 'hlsjs'
 import Artplayer from 'artplayer'
-import { api, codecLabel, fmtSize, fmtTime, langLabel, parseEpisode, prettyTitle } from '../api'
+import { api, codecLabel, fmtSize, fmtTime, langLabel, loadCachedEpisodeDanmaku, parseEpisode, prettyTitle, syncEpisodeDanmaku } from '../api'
+import { createDanmakuOverlay } from '../danmakuOverlay.js'
 import { getProgress, saveProgress } from '../progress'
 import { useGamepad, useGamepadContext } from '../gamepad/useGamepad.js'
 import PlayerPad from '../gamepad/PlayerPad.vue'
@@ -55,6 +56,82 @@ const v = computed(() => info.value?.probe?.video)
 const playKey = computed(() => info.value?.playKey || props.path)
 const activeLibrary = computed(() => info.value?.libraryId || props.library)
 const watchTarget = (path) => ({ name: 'watch', query: { path, library: activeLibrary.value } })
+
+const DANMAKU_PREFERENCE = 'anishare:danmaku-enabled'
+const danmakuEnabled = ref(true)
+try { danmakuEnabled.value = localStorage.getItem(DANMAKU_PREFERENCE) !== 'false' } catch {}
+const danmakuItems = shallowRef([])
+const danmakuStatus = ref('')
+const danmakuAvailable = computed(() => Boolean(info.value?.episodeId && info.value.hasDanmaku))
+let danmakuRequest = null
+let danmakuOverlay = null
+let danmakuControl = null
+
+function toggleDanmaku() {
+  if (!danmakuAvailable.value) return
+  danmakuEnabled.value = !danmakuEnabled.value
+  try { localStorage.setItem(DANMAKU_PREFERENCE, String(danmakuEnabled.value)) } catch {}
+}
+
+function updateDanmaku() {
+  // The HLS playlist starts at zero for every session. Its source start is
+  // needed only by the overlay to compare comments with the original video.
+  danmakuOverlay?.update(danmakuItems.value, danmakuEnabled.value, hlsSession.value?.start || 0)
+  if (!danmakuControl) return
+  const state = danmakuEnabled.value ? '开启' : '关闭'
+  danmakuControl.setAttribute('aria-pressed', String(danmakuEnabled.value))
+  danmakuControl.title = `弹幕${state}（D） · ${danmakuStatus.value}`
+}
+
+watch([danmakuItems, danmakuEnabled, hlsSession, danmakuStatus], updateDanmaku)
+
+function showDanmakuRefreshFailure() {
+  danmakuStatus.value = danmakuItems.value.length ? `${danmakuItems.value.length} 条 · 已使用缓存 · 刷新失败` : '弹幕来源获取失败'
+}
+
+async function refreshDanmaku(episodeId, controller) {
+  try {
+    const data = await syncEpisodeDanmaku(episodeId, { signal: controller.signal })
+    if (controller.signal.aborted) return
+    const sources = data.sources || []
+    if (sources.length && sources.every(source => source.status === 'unavailable')) showDanmakuRefreshFailure()
+    else {
+      danmakuItems.value = data.items
+      const messages = [data.items.length ? `${data.items.length} 条` : '暂无弹幕']
+      if (sources.some(source => source.status === 'cached')) messages.push('已使用缓存')
+      if (sources.some(source => source.status === 'unavailable')) messages.push('部分来源获取失败')
+      danmakuStatus.value = messages.join(' · ')
+    }
+  } catch {
+    if (!controller.signal.aborted) showDanmakuRefreshFailure()
+  } finally {
+    if (danmakuRequest === controller) danmakuRequest = null
+  }
+}
+
+async function loadDanmaku(episodeId) {
+  const controller = new AbortController()
+  danmakuRequest = controller
+  danmakuStatus.value = '正在读取缓存'
+  try {
+    const cached = await loadCachedEpisodeDanmaku(episodeId, { signal: controller.signal })
+    if (controller.signal.aborted) return
+    danmakuItems.value = cached.items
+  } catch {
+    if (controller.signal.aborted) return
+  }
+  danmakuStatus.value = danmakuItems.value.length ? `${danmakuItems.value.length} 条 · 正在刷新` : '正在同步'
+  void refreshDanmaku(episodeId, controller)
+}
+
+async function waitForInitialDanmaku(cache) {
+  let timer
+  try {
+    await Promise.race([cache, new Promise(resolve => { timer = setTimeout(resolve, 250) })])
+  } finally {
+    clearTimeout(timer)
+  }
+}
 
 /* ---------------- 手柄（Gamepad） ---------------- */
 const subtitleIndex = ref(0) // 0 = 关闭字幕，其余对应 subtitleTracks 下标
@@ -133,6 +210,9 @@ function releaseSession() {
 function destroy() {
   eventCleanup()
   eventCleanup = () => {}
+  danmakuOverlay?.destroy()
+  danmakuOverlay = null
+  danmakuControl = null
   stopHls()
   releaseSession()
   if (art.value) {
@@ -477,6 +557,20 @@ function fmtCodec() {
 }
 
 function bindEvents(artplayer) {
+  if (danmakuAvailable.value) {
+    const button = document.createElement('button')
+    button.type = 'button'
+    button.className = 'danmaku-toggle'
+    button.textContent = '弹幕'
+    button.addEventListener('click', toggleDanmaku)
+    artplayer.controls.add({ name: 'danmaku', position: 'right', index: 10, html: button })
+    artplayer.hotkey.add('KeyD', (event) => {
+      if (!event.repeat && !gamepad.overlay) toggleDanmaku()
+    })
+    danmakuControl = button
+    danmakuOverlay = createDanmakuOverlay(artplayer.template.$danmuku, artplayer.video)
+    updateDanmaku()
+  }
   // 进度条上的鼠标/触摸操作 = 用户主动跳转（每个播放器只注册一次）
   const bar = artplayer.controls?.progress?.$progress || artplayer.template?.$progress || document.querySelector('.art-progress')
   if (bar) {
@@ -843,6 +937,10 @@ function detectType(name) {
 async function load() {
   rememberProgress({ keepalive: true })
   const version = ++generation
+  danmakuRequest?.abort()
+  danmakuRequest = null
+  danmakuItems.value = []
+  danmakuStatus.value = ''
   destroy()
   loading.value = true
   error.value = ''
@@ -862,11 +960,13 @@ async function load() {
     const [data, progress] = await Promise.all([api.video(props.path, props.library), getProgress().catch(() => [])])
     if (version !== generation || disposed) return
     info.value = data
+    const danmakuCache = danmakuAvailable.value ? loadDanmaku(data.episodeId) : null
     const saved = progress.find((item) => item.libraryId === data.libraryId && item.path === (data.playKey || props.path))
     const fromQuery = Number.isFinite(props.t) ? Math.max(0, props.t) : 0
     const wanted = fromQuery > 0 ? fromQuery : saved && saved.time > 10 && saved.time < (data.duration || Infinity) - 30 ? saved.time : 0
     const startAt = Math.min(wanted, data.duration > 0 ? Math.max(0, data.duration - 1) : wanted)
     resumeAt = startAt
+    if (danmakuCache) await waitForInitialDanmaku(danmakuCache)
     await nextTick()
     if (version !== generation || disposed) return
     if (data.playback.directPlay) {
@@ -892,6 +992,7 @@ onBeforeUnmount(() => {
   rememberProgress({ keepalive: true })
   disposed = true
   generation++
+  danmakuRequest?.abort()
   window.removeEventListener('pagehide', onPageHide)
   destroy()
 })
@@ -965,7 +1066,7 @@ function back() {
               <div class="subtitle-tracks"><span v-for="s in subs" :key="s.path" :class="{ 'image-subtitle': s.image }">{{ langLabel(s.lang) || '外挂' }} · {{ s.ext.slice(1).toUpperCase() }}{{ s.image ? '（图形字幕）' : '' }}</span><span v-for="s in streams" :key="s.index">内挂 · {{ langLabel(s.language) || codecLabel(s.codec) }}{{ s.title ? ` ${s.title}` : '' }}</span><p v-if="!subs.length && !streams.length">暂无字幕。可将同名 .ass / .srt 字幕放在视频旁。</p></div>
             </div>
           </details>
-          <p class="keyboard-hint"><kbd>Space</kbd> 播放 / 暂停 <span>·</span><kbd>←</kbd><kbd>→</kbd> 快退 / 快进 <span>·</span><kbd>F</kbd> 全屏</p>
+          <p class="keyboard-hint"><kbd>Space</kbd> 播放 / 暂停 <span>·</span><kbd>←</kbd><kbd>→</kbd> 快退 / 快进 <span>·</span><kbd>F</kbd> 全屏 <template v-if="danmakuAvailable"><span>·</span><kbd>D</kbd> 开关弹幕</template></p>
           <p class="keyboard-hint gamepad-hint"><kbd>手柄</kbd> A 播放 / 暂停 <span>·</span><kbd>←</kbd><kbd>→</kbd> 快退 / 快进 <span>·</span><kbd>↑</kbd><kbd>↓</kbd> 音量 <span>·</span><kbd>Y</kbd> 播放设置 <span>·</span><kbd>B</kbd> 返回</p>
         </section>
 
@@ -998,6 +1099,8 @@ function back() {
       :rate="playbackRate"
       :volume="volume"
       :playing="playing"
+      :danmaku-enabled="danmakuEnabled"
+      :danmaku-available="danmakuAvailable"
       :has-prev="Boolean(prevEp)"
       :has-next="Boolean(nextEp)"
       :links="padLinks"
@@ -1010,6 +1113,7 @@ function back() {
       @set-rate="padSetRate"
       @set-volume="padSetVolume"
       @toggle-fullscreen="padToggleFullscreen"
+      @toggle-danmaku="toggleDanmaku"
     />
   </div>
 </template>
@@ -1122,6 +1226,9 @@ button:focus-visible, a:focus-visible, summary:focus-visible { outline: 2px soli
 .player-page .art-video-player .art-setting-panel { background: #141417f5; backdrop-filter: blur(16px); border-radius: 8px; border: 1px solid #ffffff14; color: #dedee5; }
 .player-page .art-video-player .art-setting-panel .art-setting-item:hover { background: #a78bfa0b; }
 .player-page .art-video-player .art-subtitle { bottom: 64px; text-shadow: 0 2px 4px #000, 0 0 3px #000; }
+.player-page .danmaku-toggle { border: 1px solid #ffffff35; border-radius: 4px; background: #0b0b10b0; color: #dddde5; font-family: inherit; font-size: 12px; font-weight: 600; line-height: 1; margin: 0 7px; padding: 5px 7px; }
+.player-page .danmaku-toggle[aria-pressed="true"] { border-color: #a78bfa85; color: #e2d3ff; background: #503a7566; }
+.player-page .danmaku-toggle:hover:not(:disabled), .player-page .danmaku-toggle:focus-visible { border-color: #c4b5fd; }
 .player-page .art-video-player .art-notice { background: #141417ee; border: 1px solid #ffffff14; border-radius: 5px; font-size: 12px; color: #c9c9d2; }
 .player-page .art-video-player .art-mask-show .art-state { border-radius: 50%; }
 .player-page .art-video-player .art-info { border-radius: 7px; background: #101013f0; }

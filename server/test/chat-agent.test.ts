@@ -161,7 +161,7 @@ test('ChatAgent 拆分系统提示词、最新提问与历史轮次', () => {
   const systemPrompt = agent.systemPrompt()
   assert.match(systemPrompt, /媒体助手/)
   assert.match(systemPrompt, /不要编造/)
-  assert.match(systemPrompt, /没有删除工具/)
+  assert.match(systemPrompt, /删除工具仅用于弹幕来源关联/)
   assert.match(systemPrompt, /不要泄露/)
 
   const messages = [

@@ -10,6 +10,8 @@ import { createSubtitleService } from './subtitle.service.ts'
 import type { MediaProbe, MediaProbeSubtitle } from './ffmpeg.service.ts'
 import type { SubtitleService, SubtitleStream } from './subtitle.service.ts'
 import type { FileResource, MediaEntry } from '../model/media.model.ts'
+import type { CatalogModels } from '../model/catalog.model.ts'
+import type { DanmakuModel } from '../model/danmaku.model.ts'
 import type { AppConfig, Library } from '../types.ts'
 
 /** A listing row plus the episode hint some callers attach at runtime. */
@@ -60,6 +62,8 @@ export interface VideoPayload {
   subs: SubtitleEntry[]
   streams: MediaProbeSubtitle[]
   episodes: EpisodeEntry[]
+  episodeId: number | null
+  hasDanmaku: boolean
   episodeIndex: number
   playback: PlaybackDecision
 }
@@ -84,6 +88,8 @@ function detectLanguage(name: string): string {
 export function createMediaService(
   settings: AppConfig = config,
   subtitles: SubtitleService = createSubtitleService({ dataDir: settings.dataDir }),
+  catalog?: Pick<CatalogModels, 'findVideoId'>,
+  danmaku?: Pick<DanmakuModel, 'listByEpisode'>,
 ): MediaService {
   const libraryFor = (id?: string): Library => settings.getLibrary(id || settings.defaultLibraryId)
   return {
@@ -129,6 +135,7 @@ export function createMediaService(
         total: item.episode?.total || 0, season: item.episode?.season || 0,
         current: item.path === canonicalPath,
       }))
+      const episodeId = catalog?.findVideoId(library.id, relativeParts.join('/')) ?? null
       return {
         path: canonicalPath, libraryId: library.id, libraryName: library.name,
         seriesPath, seriesTitle: relativeParts[0], poster, playKey: canonicalPath,
@@ -136,6 +143,7 @@ export function createMediaService(
         dirName: path.basename(path.dirname(absolutePath)) || library.name,
         size: stat.size, mtime: stat.mtimeMs, duration: information?.duration || 0,
         probe: information, subs, streams: information?.subtitles || [], episodes,
+        episodeId, hasDanmaku: episodeId !== null && Boolean(danmaku?.listByEpisode(episodeId).length),
         episodeIndex: episodes.findIndex((item) => item.current),
         playback: { directPlay, needsTranscode: !directPlay, reason },
       }

@@ -58,7 +58,7 @@ POST /api/libraries/bangumi/scan
 - 立即返回 202，扫描在后台执行，用 `GET /api/tasks/42` 查看状态与结果。
 - `maxDepth` 可选，0–10，默认 4。
 - 同一媒体库同时只允许一个扫描，重复触发返回 409 `SCAN_RUNNING`。
-- 扫描结果包含 `visited`、`changed`、`failed`、`missing`、`classified`、`synced`、`deferred`、`durationMs`。
+- 扫描结果包含 `visited`、`changed`、`failed`、`missing`、`classified`、`synced`、`deferred`、`durationMs`。启用 AI 后，番剧库扫描还会为缺少关联的正片检索 C 站，`danmakuLinked` 是新增关联的剧集数，`danmakuFailed` 是弹幕关联阶段出错的作品目录数。
 - AI 未启用时，需要分类的目录记为 `failed` 并等待下次扫描，不会被误标为已处理。
 
 ## 定时任务

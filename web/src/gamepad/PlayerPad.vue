@@ -20,6 +20,8 @@ const props = defineProps({
   rate: { type: Number, default: 1 },
   volume: { type: Number, default: 0.9 },
   playing: { type: Boolean, default: false },
+  danmakuEnabled: { type: Boolean, default: false },
+  danmakuAvailable: { type: Boolean, default: false },
   hasPrev: { type: Boolean, default: false },
   hasNext: { type: Boolean, default: false },
   links: { type: Array, default: () => [] }, // [{ label, to }]
@@ -35,6 +37,7 @@ const emit = defineEmits([
   'set-rate',
   'set-volume',
   'toggle-fullscreen',
+  'toggle-danmaku',
 ])
 
 const TABS = [
@@ -327,6 +330,9 @@ function pickLink() {
               <div class="pad-controls">
                 <button type="button" class="pad-action" @click="emit('toggle-fullscreen')">
                   <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5" /></svg>全屏
+                </button>
+                <button v-if="danmakuAvailable" type="button" class="pad-action" :aria-pressed="danmakuEnabled" @click="emit('toggle-danmaku')">
+                  弹幕 · {{ danmakuEnabled ? '开启' : '关闭' }}
                 </button>
               </div>
             </div>

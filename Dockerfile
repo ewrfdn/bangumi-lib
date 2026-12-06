@@ -12,7 +12,7 @@ COPY server/package.json server/package-lock.json ./
 RUN npm ci --ignore-scripts --no-audit --no-fund
 COPY server/tsconfig.json ./
 COPY server/src ./src
-RUN ./node_modules/.bin/tsc -p tsconfig.json
+RUN npm run build
 
 FROM node:22-alpine AS runtime
 RUN apk add --no-cache ffmpeg tini libstdc++

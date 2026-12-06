@@ -1,6 +1,7 @@
 import Fastify, { LogController } from 'fastify'
 import type { FastifyError, FastifyRequest, FastifyReply, FastifyServerOptions } from 'fastify'
 import cors from '@fastify/cors'
+import path from 'node:path'
 import { config } from './config.ts'
 import { createDatabase, type AniShareDatabase } from './model/database.ts'
 import { createAuthService } from './service/auth.service.ts'
@@ -27,14 +28,17 @@ import { createMediaAgentService } from './service/media-agent.service.ts'
 import { createScanService } from './service/scan.service.ts'
 import { createTaskRunner } from './service/task-runner.service.ts'
 import { createChatService } from './service/chat.service.ts'
+import { DanmakuService } from './service/danmaku.service.ts'
 import { createSchedulerManager } from './scheduler/manager.ts'
 import { createTaskRegistry, type TaskRegistry } from './scheduler/registry.ts'
 import { createCrawlerRegistry } from './crawler/registry.ts'
+import type { FetchLike } from './crawler/http-client.ts'
 import { registerAuthController } from './controller/auth.controller.ts'
 import { registerAssetsController } from './controller/assets.controller.ts'
 import { registerAgentChatController } from './controller/agent-chat.controller.ts'
 import { AgentManager } from './agent/AgentManager.ts'
 import { BangumiAgent } from './agent/agents/bangumi.agent.ts'
+import { DanmakuAgent } from './agent/agents/danmaku.agent.ts'
 import { ChatAgent } from './agent/agents/chat.agent.ts'
 import { runPiAgent, runPiAgentWithTools } from './agent/pi.runtime.ts'
 import type { AppConfig } from './types.ts'
@@ -47,6 +51,7 @@ export interface Services {
   subtitles: ReturnType<typeof createSubtitleService>
   media: ReturnType<typeof createMediaService>
   playback: ReturnType<typeof createPlaybackService>
+  danmaku: DanmakuService
   aiSettings: ReturnType<typeof createAiSettingsService>
   searchSettings: ReturnType<typeof createSearchSettingsService>
   search: ReturnType<typeof createDeepSeekSearchService>
@@ -76,6 +81,7 @@ export interface CreateAppOptions extends Partial<AppConfig> {
   runPiAgentWithTools?: typeof runPiAgentWithTools
   /** 便于测试注入 DeepSeek 搜索请求实现。 */
   searchFetch?: typeof fetch
+  danmakuFetch?: FetchLike
   taskRegistry?: TaskRegistry
   tasksTimezone?: string
 }
@@ -101,8 +107,17 @@ export async function createApp(options: CreateAppOptions = {}) {
   services.progress = createProgressService(database, settings)
   services.library = createLibraryService({ database, settings })
   services.subtitles = createSubtitleService({ dataDir: settings.dataDir })
-  services.media = createMediaService(settings, services.subtitles)
+  services.media = createMediaService(settings, services.subtitles, database.catalog, database.danmaku)
   services.playback = createPlaybackService(settings)
+  services.danmaku = new DanmakuService(database.danmaku, path.join(settings.dataDir, 'danmaku'), {
+    fetchImpl: options.danmakuFetch,
+    logger: app.log,
+    getEpisodeNumber(episodeId) {
+      const video = database.catalog.videos.find({ id: episodeId })
+      return video?.videoType === 'main' && Number.isSafeInteger(video.videoIndex) && video.videoIndex > 0 ? video.videoIndex : null
+    },
+  })
+  app.addHook('preClose', async () => services.danmaku.close())
   services.aiSettings = createAiSettingsService(database, settings)
   services.searchSettings = createSearchSettingsService({ database, settings, aiSettings: services.aiSettings })
   services.search = createDeepSeekSearchService({ settings: services.searchSettings, logger: app.log, fetchImpl: options.searchFetch })
@@ -140,6 +155,7 @@ export async function createApp(options: CreateAppOptions = {}) {
     services, models: database.catalog, mediaSync: services.mediaSync,
     search: services.search, searchSettings: services.searchSettings,
   }))
+  services.agentManager.register(new DanmakuAgent(services.danmaku, database.catalog))
   services.agentManager.register(new ChatAgent({
     services, models: database.catalog, settings, logger: app.log,
     search: services.search, searchSettings: services.searchSettings,
@@ -148,7 +164,7 @@ export async function createApp(options: CreateAppOptions = {}) {
   services.mediaAgent = createMediaAgentService({ aiSettings: services.aiSettings, agents: services.agentManager })
   services.scan = createScanService({
     libFolderService: services.libFolder, mediaSync: services.mediaSync, models: database.catalog,
-    settings, mediaAgent: services.mediaAgent, logger: app.log,
+    settings, mediaAgent: services.mediaAgent, danmaku: database.danmaku, logger: app.log,
   })
   services.taskRunner = createTaskRunner({ models: database.catalog, logger: app.log })
   services.scheduler = createSchedulerManager({

@@ -108,7 +108,7 @@ timeoutMs = 120_000
 | `list_tasks` / `get_task` 任务记录 | |
 | `list_scheduler_tasks` 定时任务配置 | |
 
-写工具只在用户明确要求执行/整理时使用；不提供删除工具；批量扫描前先说明范围。
+写工具只在用户明确要求执行时使用。弹幕工具包括 `search_danmaku`、`list_danmaku_sources`、`add_danmaku_source` 和 `remove_danmaku_source`，按视频记录 ID 关联剧集。批量扫描前先说明范围。
 `scan_library` 支持 `force: true`：忽略目录 mtime 缓存重新分类所有目录，用于重试上次没有识别出来的目录
 （会再次调用模型，属于显式操作）。`search_bangumi` 返回 0 条且联网搜索可用时，助手可以先 `web_search`
 确认标题/别名再重试，网页结果不能当作 Bangumi ID。

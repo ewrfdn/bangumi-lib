@@ -10,7 +10,7 @@
   "scripts": {
     "start": "node dist/index.js",
     "dev": "node --watch src/index.ts",
-    "build": "tsc -p tsconfig.json",
+    "build": "tsc -p tsconfig.json && node -e \"require('node:fs').cpSync('src/agent/prompts', 'dist/agent/prompts', { recursive: true })\"",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "test": "node --test",
     "setup:ffmpeg": "node ../scripts/install-ffmpeg.mjs"
@@ -19,6 +19,7 @@
     "@earendil-works/pi-agent-core": "1.5.0",
     "@earendil-works/pi-ai": "1.5.0",
     "@fastify/cors": "^11.3.1",
+    "@rgrove/parse-xml": "^5.2.0",
     "better-sqlite3": "^12.11.1",
     "croner": "^11.0.0",
     "fastify": "^5.12.7",

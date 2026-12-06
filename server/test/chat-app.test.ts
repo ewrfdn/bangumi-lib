@@ -101,6 +101,7 @@ function connect(port, cookie) {
 }
 
 const toolNamesOf = (app) => app.services.agentManager.get('chat').tools({ messages: [] }).map((tool) => tool.name)
+const danmakuToolNames = ['search_danmaku', 'list_danmaku_sources', 'add_danmaku_source', 'remove_danmaku_source']
 
 test('真实应用未启用模型时：ready 与 chat.tools 一致、aiEnabled=false，chat 返回 AI_DISABLED', async () => {
   const { app, port } = await makeApp()
@@ -113,7 +114,7 @@ test('真实应用未启用模型时：ready 与 chat.tools 一致、aiEnabled=f
     assert.deepEqual(ready.agent, { type: 'chat', label: '媒体助手' })
     assert.equal(ready.aiEnabled, false)
     assert.equal(ready.model, null)
-    assert.equal(ready.tools.length, 20)
+    assert.equal(ready.tools.length, 24)
     assert.deepEqual(ready.tools.map((tool) => tool.name), toolNamesOf(app))
     assert.ok(!JSON.stringify(ready).includes(PROVIDER_KEY))
 
@@ -145,8 +146,9 @@ test('真实应用装配：登录+配置模型后走完整 WS 对话，上下文
     assert.deepEqual(ready.agent, { type: 'chat', label: '媒体助手' })
     assert.equal(ready.aiEnabled, true)
     assert.equal(ready.model, 'fake-chat-model')
-    assert.equal(ready.tools.length, 20)
+    assert.equal(ready.tools.length, 24)
     assert.deepEqual(ready.tools.map((tool) => tool.name), toolNamesOf(app))
+    assert.deepEqual(ready.tools.map((tool) => tool.name).filter((name) => name.includes('danmaku')), danmakuToolNames)
     assert.ok(ready.tools.some((tool) => tool.name === 'search_media' && tool.label === '搜索本地影视'))
     assert.ok(!JSON.stringify(ready).includes(PROVIDER_KEY))
 
@@ -184,7 +186,7 @@ test('真实应用装配：登录+配置模型后走完整 WS 对话，上下文
     assert.match(options.systemPrompt, /AniShare 个人媒体库的助手/)
     assert.equal(options.prompt, '最近看了什么？')
     assert.deepEqual(options.history, [{ role: 'user', content: '先前的提问' }, { role: 'assistant', content: '先前的回答' }])
-    assert.equal(options.tools.length, 20)
+    assert.equal(options.tools.length, 24)
     assert.deepEqual(options.tools.map((tool) => tool.name).sort(), [...toolNamesOf(app)].sort())
     assert.equal(options.maxTurns, 10)
     assert.equal(options.maxToolCalls, 32)

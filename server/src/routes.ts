@@ -2,6 +2,7 @@ import type { FastifyInstance } from 'fastify'
 import { registerLibraryController } from './controller/library.controller.ts'
 import { registerMediaController } from './controller/media.controller.ts'
 import { registerPlaybackController } from './controller/playback.controller.ts'
+import { registerDanmakuController } from './controller/danmaku.controller.ts'
 import { registerProgressController } from './controller/progress.controller.ts'
 import { registerAiController } from './controller/ai.controller.ts'
 import { registerCatalogController } from './controller/catalog.controller.ts'
@@ -21,6 +22,7 @@ export default async function registerRoutes(app: FastifyInstance, { services, s
   registerLibraryController(app, { libraryService: services.library })
   registerMediaController(app, { mediaService: services.media })
   registerPlaybackController(app, { playbackService: services.playback })
+  registerDanmakuController(app, { danmaku: services.danmaku, episodes: services.localMediaVideo })
   registerProgressController(app, { progressService: services.progress })
   registerAiController(app, {
     aiSettingsService: services.aiSettings,
@@ -31,7 +33,7 @@ export default async function registerRoutes(app: FastifyInstance, { services, s
   })
   registerCatalogController(app, { catalogService: services.catalog })
   registerLocalMediaController(app, { localMediaService: services.localMedia })
-  registerLocalMediaVideoController(app, { localMediaVideoService: services.localMediaVideo })
+  registerLocalMediaVideoController(app, { localMediaVideoService: services.localMediaVideo, danmaku: services.danmaku })
   registerMediaTracksController(app, { mediaTracksService: services.mediaTracks })
   registerTaskController(app, { taskService: services.task })
   registerMetadataController(app, { metadataService: services.metadata })

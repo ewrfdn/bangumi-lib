@@ -616,7 +616,8 @@ function taskSummary(task) {
   if (task.status === 'queued') return '等待执行'
   if (task.status === 'running') return taskProgress(task) ? `进度 ${taskProgress(task)}%` : '执行中…'
   if (task.type === 'scan_library' && task.result && typeof task.result === 'object') {
-    const fields = [['failed', '失败'], ['classified', '分类'], ['synced', '同步'], ['deferred', '等待'], ['visited', '访问'], ['missing', '缺失']]
+    const fields = [['failed', '失败'], ['classified', '分类'], ['synced', '同步'], ['deferred', '等待'], ['visited', '访问'], ['missing', '缺失'],
+      ['danmakuLinked', '弹幕关联'], ['danmakuFailed', '弹幕失败']]
     const parts = fields
       .filter(([key]) => typeof task.result[key] === 'number')
       .map(([key, label]) => `${label} ${task.result[key]}`)

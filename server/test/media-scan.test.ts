@@ -193,3 +193,85 @@ test('a disabled agent defers new folders instead of marking them processed', as
   assert.equal(row.status, 'failed')
   assert.match(row.error, /未启用/)
 })
+
+test('post-scan danmaku uses final catalog videos, preserves existing links and retries failed bindings', async (t) => {
+  const isolated = createDatabase(':memory:')
+  t.after(() => isolated.close())
+  const models = isolated.catalog
+  const catalog = createCatalogService(models)
+  const danmaku = isolated.danmaku
+  function makeBinding(title, mediaType = 'anime', libraryId = 'bangumi') {
+    const media = catalog.create({ title, mediaType })
+    return models.localMedia.create({ folderName: title, folderPath: title, folderHash: title, libraryId, mediaId: media.id })
+  }
+  function makeVideo(binding, videoIndex, fields = {}) {
+    return models.videos.create({ title: `EP${videoIndex}`, videoIndex, videoType: 'main', missing: false, mediaPath: `${videoIndex}.mkv`, mediaId: binding.mediaId, localMediaId: binding.id, mtimeMs: 0, ...fields })
+  }
+  const existing = makeBinding('Existing')
+  const flaky = makeBinding('Flaky')
+  const noMatch = makeBinding('No match')
+  const film = makeBinding('Film', 'movie')
+  const other = makeBinding('Other library', 'anime', 'other')
+  const linked = makeVideo(existing, 1)
+  const retried = makeVideo(flaky, 1)
+  const unmatched = makeVideo(noMatch, 1)
+  makeVideo(existing, 10, { missing: true })
+  makeVideo(existing, 11, { videoType: 'extra' })
+  makeVideo(existing, 11.5)
+  makeVideo(film, 1)
+  makeVideo(other, 1)
+  const link = episodeId => danmaku.add({ episodeId, sourceSite: 'tucao', originalUrl: 'https://www.tucao.my/play/h4107841/', type: 'xml' })
+  link(linked.id)
+  let discovered
+  let failOnce = true
+  const requested = []
+  const scanner = createScanService({
+    settings: config, models, danmaku,
+    libFolderService: { async scan() { return { visited: 0, changed: 0, failed: 0, missing: 0, durationMs: 0 } } },
+    mediaSync: {
+      findBinding: () => null,
+      async syncVideos(binding) {
+        if (binding.id === existing.id && !discovered) discovered = makeVideo(existing, 2)
+        return {}
+      },
+    },
+    mediaAgent: {
+      enabled: () => true,
+      async classify() { throw new Error('No changed folders') },
+      async associateDanmaku({ localMediaId, episodes }) {
+        requested.push([localMediaId, episodes.map(episode => episode.id)])
+        if (localMediaId === noMatch.id) return { text: '', model: 'test', stopReason: 'stop' }
+        if (localMediaId === flaky.id && failOnce) {
+          failOnce = false
+          throw new Error('Temporary provider error')
+        }
+        for (const episode of episodes) link(episode.id)
+      },
+    },
+  })
+
+  const first = await scanner.scanLibrary('bangumi')
+  assert.equal(first.failed, 0)
+  assert.equal(first.danmakuLinked, 1)
+  assert.equal(first.danmakuFailed, 1)
+  assert.deepEqual(requested, [[noMatch.id, [unmatched.id]], [flaky.id, [retried.id]], [existing.id, [discovered.id]]])
+  assert.equal(danmaku.listByEpisode(linked.id).length, 1)
+
+  requested.length = 0
+  const second = await scanner.scanLibrary('bangumi')
+  assert.equal(second.danmakuLinked, 1)
+  assert.equal(second.danmakuFailed, 0)
+  assert.deepEqual(requested, [[flaky.id, [retried.id]]])
+
+  requested.length = 0
+  const third = await scanner.scanLibrary('bangumi')
+  assert.equal(third.danmakuLinked, 0)
+  assert.deepEqual(requested, [])
+
+  const newlyUnmatched = makeVideo(noMatch, 2)
+  await scanner.scanLibrary('bangumi')
+  assert.deepEqual(requested, [[noMatch.id, [unmatched.id, newlyUnmatched.id]]])
+  requested.length = 0
+  await scanner.scanLibrary('bangumi', { force: true })
+  assert.deepEqual(requested, [[noMatch.id, [unmatched.id, newlyUnmatched.id]]])
+})

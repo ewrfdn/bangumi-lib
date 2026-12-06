@@ -52,6 +52,7 @@ export interface LibraryCatalog {
 export type LibrarySeries = ScanEntry & { media: Media | null; mediaCount: number; localCover: string | null }
 
 export interface SeriesVideo {
+  episodeId: number | null
   name: string
   path: string
   seasonPath: string
@@ -254,6 +255,7 @@ export function createLibraryService({ database, settings = config }: LibrarySer
             row = rows.get(`${binding.id}:${dbMediaPath}`)
           }
           videos.push({
+            episodeId: row?.id ?? null,
             name: item.name,
             path: videoPath,
             seasonPath: subPath ? '/' + subPath.split('/').map(encodeURIComponent).join('/') : virtualPath,
@@ -280,6 +282,7 @@ export function createLibraryService({ database, settings = config }: LibrarySer
           const binding = bindings.find((item) => item.folderPath === relRoot)
           const row = binding ? rows.get(`${binding.id}:${entry.name}`) : undefined
           videos.push({
+            episodeId: row?.id ?? database.catalog.findVideoId(library.id, relRoot),
             name: entry.name, path: virtualPath, seasonPath: '', seasonName: '全部剧集',
             mediaId: binding?.mediaId ?? null, coverPath: row?.coverPath ?? null,
             videoType: row?.videoType === 'extra' ? 'extra' : 'main', videoIndex: row?.videoIndex ?? 0,

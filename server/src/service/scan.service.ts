@@ -3,18 +3,31 @@ import { VIDEO_EXTS } from '../model/media.model.ts'
 import type { AgentRunResult } from '../agent/types.ts'
 import type { ScanAncestorBinding } from '../agent/agents/bangumi.agent.ts'
 import type { CatalogModels } from '../model/catalog.model.ts'
-import type { AppConfig, LibraryId, Logger, LocalMedia } from '../types.ts'
+import type { DanmakuModel } from '../model/danmaku.model.ts'
+import type { AppConfig, LibraryId, Logger, LocalMedia, Model } from '../types.ts'
 import type { LibFolderService, ScanFolderChange } from './lib-folder.service.ts'
-import type { MediaAgentContext } from './media-agent.service.ts'
+import type { DanmakuScanAgentContext, DanmakuScanAgentResult, MediaAgentContext } from './media-agent.service.ts'
 
 /** 本层是否有可直接入库的视频文件（字幕/图片/压缩包不算）。 */
 const hasDirectVideo = (entries: ScanFolderChange['entries']): boolean =>
   entries.items.some((item) => item.kind === 'file' && typeof item.ext === 'string' && VIDEO_EXTS.has(`.${item.ext.toLowerCase()}`))
+const DANMAKU_SEARCH_RETRY_MS = 60 * 60 * 1000
+
+function* listAll<T>(model: Model<T>, filters: Record<string, unknown>): Iterable<T> {
+  let offset = 0
+  while (true) {
+    const page = model.list({ limit: 1000, offset, filters })
+    yield* page.items
+    offset += page.items.length
+    if (!page.items.length || offset >= page.total) return
+  }
+}
 
 /** 扫描服务依赖的 Agent 能力；与 media-agent.service 的 classify 参数一一对应。 */
 export interface ScanAgent {
   enabled(): boolean
   classify(context: MediaAgentContext): Promise<AgentRunResult>
+  associateDanmaku?(context: DanmakuScanAgentContext): Promise<DanmakuScanAgentResult>
 }
 
 /** 扫描服务用到媒体同步的两个入口。 */
@@ -38,6 +51,8 @@ export interface LibraryScanSummary {
   visited: number
   changed: number
   failed: number
+  danmakuLinked: number
+  danmakuFailed: number
   missing: number
   durationMs: number
 }
@@ -52,6 +67,7 @@ export interface ScanServiceDependencies {
   models: CatalogModels
   settings: AppConfig
   mediaAgent?: ScanAgent
+  danmaku?: Pick<DanmakuModel, 'listByEpisode'>
   logger?: Logger
 }
 
@@ -59,7 +75,8 @@ export interface ScanServiceDependencies {
  * 扫描编排：目录变更 → 已绑定且有资料来源的直接同步视频，其余交给 Agent。
  * Agent 未启用时只做确定性同步，并把待分类目录留到下一次扫描。
  */
-export function createScanService({ libFolderService, mediaSync, models, settings, mediaAgent, logger }: ScanServiceDependencies): ScanService {
+export function createScanService({ libFolderService, mediaSync, models, settings, mediaAgent, danmaku, logger }: ScanServiceDependencies): ScanService {
+  const completedDanmakuSearches = new Map<number, { fingerprint: string; retryAt: number }>()
   /**
    * 查出当前目录所有已绑定的祖先目录（从浅到深）。
    * 祖先绑定会递归同步视频，子目录里的视频通常已经是该作品的番外/资源；
@@ -88,8 +105,9 @@ export function createScanService({ libFolderService, mediaSync, models, setting
   }
 
   async function scanLibrary(libraryId: LibraryId, { maxDepth = 4, force = false, signal }: ScanLibraryOptions = {}): Promise<LibraryScanSummary> {
+    const startedAt = Date.now()
     const library = settings.getLibrary(libraryId)
-    const summary = { libraryId: library.id, classified: 0, synced: 0, deferred: 0, failed: 0 }
+    const summary = { libraryId: library.id, classified: 0, synced: 0, deferred: 0, failed: 0, danmakuLinked: 0, danmakuFailed: 0 }
     const syncedBindings = new Set<number>()
 
     const result = await libFolderService.scan(library.id, {
@@ -134,12 +152,13 @@ export function createScanService({ libFolderService, mediaSync, models, setting
 
     // 目录 mtime 未变化时不会触发 onChanged；已绑定目录仍要补扫，才能补齐新视频
     // 和缺失的视频中间帧封面。同步是幂等的，已处理的绑定不重复执行。
-    const bindings = models.localMedia.list({ limit: 1000, offset: 0, filters: { libraryId: library.id } }).items
+    const bindings = [...listAll(models.localMedia, { libraryId: library.id })]
     for (const binding of bindings) {
       if (syncedBindings.has(binding.id)) continue
       if (signal?.aborted) throw new HttpError(499, '扫描已取消', 'CANCELLED')
       try {
         await mediaSync.syncVideos(binding, { signal })
+        syncedBindings.add(binding.id)
         summary.synced += 1
       } catch (error) {
         if (signal?.aborted) throw error
@@ -148,7 +167,52 @@ export function createScanService({ libFolderService, mediaSync, models, setting
       }
     }
 
-    return { ...summary, ...result, failed: summary.failed + result.failed }
+    if (danmaku && mediaAgent?.associateDanmaku && mediaAgent.enabled()) {
+      const now = Date.now()
+      for (const [id, search] of completedDanmakuSearches) {
+        if (search.retryAt <= now) completedDanmakuSearches.delete(id)
+      }
+      for (const binding of bindings) {
+        if (signal?.aborted) throw new HttpError(499, '扫描已取消', 'CANCELLED')
+        if (!syncedBindings.has(binding.id)) continue
+        const media = models.media.find({ id: binding.mediaId })
+        if (media?.mediaType !== 'anime') continue
+
+        const episodes = [...listAll(models.videos, { localMediaId: binding.id, videoType: 'main', missing: false })]
+          .filter(video => Number.isSafeInteger(video.videoIndex) && video.videoIndex > 0 && !danmaku.listByEpisode(video.id).length)
+          .map(video => ({ id: video.id, number: video.videoIndex, title: video.title }))
+        if (!episodes.length) continue
+
+        const fingerprint = JSON.stringify([media.id, media.updatedAt, episodes.map(({ id, number }) => [id, number])])
+        if (!force && completedDanmakuSearches.get(binding.id)?.fingerprint === fingerprint) continue
+        completedDanmakuSearches.delete(binding.id)
+
+        const { id, title, season, episodeCount, airedOn, attribute } = media
+        let completed = false
+        let toolFailed = false
+        try {
+          const outcome = await mediaAgent.associateDanmaku({
+            media: { id, title, season, episodeCount, airedOn, attribute },
+            localMediaId: binding.id, folderPath: binding.folderPath, episodes, signal,
+          })
+          toolFailed = Boolean(outcome?.toolFailed)
+          completed = outcome?.stopReason === 'stop' && !toolFailed
+        } catch (error) {
+          if (signal?.aborted) throw new HttpError(499, '扫描已取消', 'CANCELLED')
+          summary.danmakuFailed += 1
+          logger?.warn?.({ library: library.id, folder: binding.folderPath, error: (error as Error).message }, '自动关联弹幕失败')
+        }
+        if (signal?.aborted) throw new HttpError(499, '扫描已取消', 'CANCELLED')
+        const linked = episodes.filter(episode => danmaku.listByEpisode(episode.id).length).length
+        summary.danmakuLinked += linked
+        if (toolFailed && linked < episodes.length) summary.danmakuFailed += 1
+        if (completed && linked < episodes.length) {
+          completedDanmakuSearches.set(binding.id, { fingerprint, retryAt: Date.now() + DANMAKU_SEARCH_RETRY_MS })
+        }
+      }
+    }
+
+    return { ...summary, ...result, failed: summary.failed + result.failed, durationMs: Date.now() - startedAt }
   }
 
   return { scanLibrary }

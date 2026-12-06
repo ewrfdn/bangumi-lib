@@ -3,6 +3,7 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
+import { Response } from 'undici'
 
 const temporary = await fs.mkdtemp(path.join(os.tmpdir(), 'anishare-scan-api-'))
 process.env.ENV_FILE = path.join(temporary, 'missing.env')
@@ -82,6 +83,54 @@ test('scan endpoints validate their input', async () => {
     assert.equal((await app.inject({ method: 'POST', url: '/api/libraries/bangumi/scan', payload: { force: 'yes' } })).statusCode, 400)
     assert.equal((await app.inject('/api/lib-folders?library=nope')).statusCode, 404)
     assert.equal((await app.inject('/api/lib-folders?unexpected=1')).statusCode, 400)
+  } finally { await app.close() }
+})
+
+test('scan searches C-site and saves episode associations without downloading comments', async () => {
+  const requested: URL[] = []
+  const pageUrl = 'https://www.tucao.my/play/h4107841/'
+  const app = await createApp({
+    dbPath: ':memory:', logger: false, authSecret: '',
+    danmakuFetch: async (url) => {
+      const address = new URL(url)
+      requested.push(address)
+      return new Response(url === pageUrl
+        ? '<ul id="player_code"><li>type=video&file=https://example.test/Show.S01E01.mp4|第1集</li></ul>'
+        : `<a class="t" href="${pageUrl}">Show A</a>`)
+    },
+    runPiAgentWithTools: async (config, options) => {
+      const search = options.tools?.find((tool) => tool.name === 'search_danmaku')
+      const associate = options.tools?.find((tool) => tool.name === 'associate_danmaku_episodes')
+      assert.ok(search && associate)
+      assert.equal(options.tools?.some((tool) => tool.name === 'remove_danmaku_source'), false)
+      const result = await search.execute('search', { query: 'Show A' }, options.signal)
+      const item = (result.details as { items: Array<{ pageUrl: string }> }).items[0]
+      assert.equal(item.pageUrl, pageUrl)
+      await associate.execute('associate', { pageUrl: item.pageUrl }, options.signal)
+      return { text: '关联完成', model: config.model }
+    },
+  })
+  try {
+    app.services.aiSettings.save({ enabled: true, model: 'fake-scan-model', baseUrl: 'https://provider.example/v1' })
+    const media = app.services.catalog.create({ title: 'Show A', mediaType: 'anime', episodeCount: 1, dataSource: 'bangumi' })
+    const local = app.services.localMedia.create({ libraryId: 'bangumi', folderPath: 'Show A/Season 1', mediaId: media.id })
+    const started = await app.inject({ method: 'POST', url: '/api/libraries/bangumi/scan' })
+    assert.equal(started.statusCode, 202)
+    const task = await waitForTask(app, started.json().taskId)
+    assert.equal(task.status, 'succeeded', JSON.stringify(task.result))
+    assert.equal(task.result.danmakuLinked, 1, JSON.stringify(task.result))
+    assert.equal(task.result.danmakuFailed, 0)
+    const [episode] = app.database.catalog.videos.list({ limit: 2, offset: 0, filters: { localMediaId: local.id } }).items
+    const [source] = app.database.danmaku.listByEpisode(episode.id)
+    assert.equal(source.originalUrl, `${pageUrl}#1`)
+    assert.equal(source.downloadedPath, null)
+    assert.deepEqual(requested.map((url) => url.pathname), ['/index.php', '/play/h4107841/'])
+    assert.equal(requested[0].searchParams.get('m'), 'content')
+
+    const noChange = await app.inject({ method: 'POST', url: '/api/libraries/bangumi/scan' })
+    const secondTask = await waitForTask(app, noChange.json().taskId)
+    assert.equal(secondTask.result.danmakuLinked, 0)
+    assert.equal(requested.length, 2)
   } finally { await app.close() }
 })
 

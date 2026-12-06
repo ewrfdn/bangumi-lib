@@ -92,6 +92,7 @@ export interface CatalogModels {
   media: MediaModel
   localMedia: Model<LocalMedia>
   videos: Model<LocalMediaVideo>
+  findVideoId(libraryId: string, relativePath: string): number | null
   tracks: TracksModel
   task: TaskModel
   transaction<T>(operation: () => T): T
@@ -117,6 +118,16 @@ export function createCatalogModels(db: DatabaseHandle): CatalogModels {
     localMediaId: 'local_media_id', videoType: 'video_type', durationMs: 'duration_ms', width: 'width', height: 'height',
     frameCount: 'frame_count', sizeBytes: 'size_bytes', mtimeMs: 'mtime_ms', missing: 'missing', ...timestamps,
   }, { booleans: ['missing'], order: 'video_index, id', search: ['title'] })
+  const videoIdByPath = db.prepare<{ libraryId: string; relativePath: string }, { id: number }>(`
+    SELECT video.id FROM local_media AS folder
+    JOIN local_media_video AS video ON video.local_media_id = folder.id
+      AND video.media_path = CASE WHEN folder.folder_path = '' THEN @relativePath
+        ELSE substr(@relativePath, length(folder.folder_path) + 2) END
+    WHERE folder.library_id = @libraryId AND video.missing = 0
+      AND (folder.folder_path = '' OR instr(@relativePath, folder.folder_path || '/') = 1)
+    ORDER BY length(folder.folder_path) DESC, folder.id
+    LIMIT 1
+  `)
 
   const tracks = records<MediaTrack>(db, 'media_tracks', {
     mediaId: 'media_id', videoIndex: 'video_index', positionMs: 'position_ms', durationMs: 'duration_ms', completed: 'completed', watchedAt: 'watched_at', ...timestamps,
@@ -161,6 +172,8 @@ export function createCatalogModels(db: DatabaseHandle): CatalogModels {
   })
   return Object.freeze({
     media, localMedia, videos, tracks, task,
+    findVideoId: (libraryId: string, relativePath: string): number | null =>
+      videoIdByPath.get({ libraryId, relativePath })?.id ?? null,
     transaction<T>(operation: () => T): T {
       if (typeof operation !== 'function') throw new TypeError('A transaction callback is required')
       if (operation.constructor?.name === 'AsyncFunction') throw new TypeError('Catalog transactions must be synchronous')

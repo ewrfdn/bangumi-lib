@@ -31,7 +31,7 @@ async function seed(app) {
   return { media, folder, video }
 }
 
-test('v3 upgrades to v6 without changing legacy history, sessions or encrypted settings; catalog survives restart', async () => {
+test('v3 upgrades to v8 without changing legacy history, sessions or encrypted settings; catalog survives restart', async () => {
   const filename = path.join(temporary, 'upgrade.sqlite')
   // An actual v3 schema, independent of the new createDatabase migration code.
   const old = new Database(filename)
@@ -45,14 +45,14 @@ test('v3 upgrades to v6 without changing legacy history, sessions or encrypted s
   old.close()
   const migrated = createDatabase(filename)
   try {
-    assert.equal(migrated.info().schemaVersion, 7)
+    assert.equal(migrated.info().schemaVersion, 8)
     assert.ok(migrated.findSession('token', 'secret', 1))
     assert.equal(migrated.getSetting('ai-config').value, 'encrypted-old-value')
   } finally { migrated.close() }
   let app = await application({ dbPath: filename })
   let media
   try {
-    assert.equal(app.database.info().schemaVersion, 7)
+    assert.equal(app.database.info().schemaVersion, 8)
     assert.equal(app.database.getProgress('/missing.mp4').time, 12)
     assert.equal(app.database.getSetting('ai-config').value, 'encrypted-old-value')
     // Avoid loading the deliberately opaque old AI value through the AI service.
@@ -65,7 +65,7 @@ test('v3 upgrades to v6 without changing legacy history, sessions or encrypted s
   } finally { await app.close() }
   const check = new Database(filename, { readonly: true })
   try {
-    assert.equal(check.pragma('user_version', { simple: true }), 7)
+    assert.equal(check.pragma('user_version', { simple: true }), 8)
     assert.equal(check.pragma('foreign_key_check').length, 0)
     assert.deepEqual(check.pragma('table_info(media_tracks)').filter(c => c.pk).sort((a, b) => a.pk - b.pk).map(c => c.name), ['media_id', 'video_index'])
   } finally { check.close() }
@@ -118,8 +118,37 @@ test('v4 adds nullable source fields without losing existing media and preserves
     assert.equal(cleared.dataSourceUrl, null)
     const created = (await request(app, 'POST', '/api/media', { title: '新影视', dataSource: 'TMDB', dataSourceUrl: 'https://www.themoviedb.org/movie/123' }, 201)).item
     assert.equal(created.dataSource, 'TMDB')
-    assert.equal(app.database.info().schemaVersion, 7)
+    assert.equal(app.database.info().schemaVersion, 8)
   } finally { await app.close() }
+})
+
+test('episode danmaku survives restart, supports multiple links, and follows episode deletion', async () => {
+  const filename = path.join(temporary, 'episode-danmaku.sqlite')
+  const app = await application({ dbPath: filename })
+  let episodeId, original, downloaded, alternate
+  try {
+    episodeId = (await seed(app)).video.id
+    const sources = app.database.danmaku
+    const link = { episodeId, sourceSite: 'tucao', originalUrl: 'https://www.tucao.my/play/h4107841/#1', type: 'xml' }
+    original = sources.add(link)
+    assert.deepEqual(original, { ...link, id: original.id, downloadedPath: null, updatedAt: null })
+    assert.deepEqual(sources.add(link), original)
+    alternate = sources.add({ ...link, originalUrl: 'https://tucao7.com/play/h4107841/#1' })
+    assert.notEqual(original.id, alternate.id)
+    assert.equal(sources.find(episodeId + 1, original.id), null)
+    assert.equal(sources.remove(episodeId + 1, alternate.id), null)
+    downloaded = sources.updateDownload(episodeId, original.id, 'danmaku/first.xml', 100)
+    assert.deepEqual(downloaded, { ...original, downloadedPath: 'danmaku/first.xml', updatedAt: 100 })
+    assert.equal(sources.updateDownload(episodeId, original.id, 'danmaku/stale.xml', 99), null)
+  } finally { await app.close() }
+
+  const database = createDatabase(filename)
+  try {
+    assert.deepEqual(database.danmaku.listByEpisode(episodeId), [downloaded, alternate])
+    assert.deepEqual(database.danmaku.remove(episodeId, alternate.id), alternate)
+    database.catalog.videos.remove({ id: episodeId })
+    assert.deepEqual(database.danmaku.listByEpisode(episodeId), [])
+  } finally { database.close() }
 })
 
 test('metadata, local folders and video CRUD round-trip JSON and preserve association constraints', async () => {

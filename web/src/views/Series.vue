@@ -3,6 +3,7 @@ import { computed, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import Poster from '../components/Poster.vue'
 import Icon from '../components/Icon.vue'
+import EpisodeDanmakuSources from '../components/EpisodeDanmakuSources.vue'
 import { api, fmtSize, mediaCoverUrl, mediaSourceLabel, mediaTypeLabel, parseEpisode } from '../api'
 
 const props = defineProps({
@@ -73,6 +74,13 @@ const totalMain = computed(() => (detail.value?.videos || []).filter((video) => 
 const totalExtra = computed(() => (detail.value?.videos || []).filter((video) => video.videoType === 'extra').length)
 const firstVideo = computed(() => groups.value.find((group) => group.videoType === 'main')?.videos?.[0]
   || groups.value[0]?.videos?.[0] || null)
+const danmakuEpisodes = computed(() => groups.value.flatMap((group) => group.videos.flatMap((video, index) => {
+  if (!video.episodeId) return []
+  return [{
+    id: video.episodeId,
+    label: `${groupTitle(group)} · ${group.videoType === 'extra' ? episodeNumber(video, index) : `第 ${episodeNumber(video, index)} 集`} · ${video.name}`,
+  }]
+})))
 const hasTags = computed(() => Boolean(heroMedia.value?.tags?.length))
 const visibleTags = computed(() => {
   const tags = heroMedia.value?.tags || []
@@ -179,6 +187,7 @@ function libraryTarget() {
           <span v-if="totalVideos" class="episode-count">{{ totalVideos }}</span>
         </div>
         <div v-if="!groups.length" class="empty"><div class="empty-icon"><Icon name="film" :size="26" /></div><h3>还没有剧集</h3><p class="muted">把视频放进这个目录后，在媒体库页刷新即可。</p><router-link class="btn small" :to="browseTarget()">打开文件浏览</router-link></div>
+        <EpisodeDanmakuSources v-if="totalVideos" :episodes="danmakuEpisodes" />
         <div v-for="(group, groupIndex) in groups" :key="group.key" class="group">
           <div v-if="groups.length > 1" class="group-heading"><h3>{{ groupTitle(group) }}</h3><span>{{ group.videoType === 'extra' ? `${group.videos.length} 个番外` : `${group.videos.length} 集` }}</span></div>
           <div class="episode-grid">

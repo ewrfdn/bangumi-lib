@@ -31,6 +31,16 @@ const q = (obj) =>
     .map(([k, v]) => `${encodeURIComponent(k)}=${encodeURIComponent(v)}`)
     .join('&')
 
+const episodeDanmakuUrl = (episodeId) => `/api/episodes/${encodeURIComponent(episodeId)}/danmaku`
+
+export function loadCachedEpisodeDanmaku(episodeId, { signal } = {}) {
+  return getJSON(`${episodeDanmakuUrl(episodeId)}/playback`, { signal })
+}
+
+export function syncEpisodeDanmaku(episodeId, { signal } = {}) {
+  return getJSON(`${episodeDanmakuUrl(episodeId)}/sync`, { method: 'POST', signal })
+}
+
 export const api = {
   authSession: () => getJSON('/api/auth/session'),
   login: (key) => getJSON('/api/auth/login', { method: 'POST', body: { key } }),
@@ -59,6 +69,7 @@ export const api = {
   series: (path, library) => getJSON(`/api/library/series?${q({ path, library })}`),
   list: (path, library) => getJSON(`/api/list?${q({ path, library })}`),
   video: (path, library) => getJSON(`/api/video?${q({ path, library })}`),
+  danmakuSources: (episodeId, { signal } = {}) => getJSON(episodeDanmakuUrl(episodeId), { signal }),
 
   streamUrl: (path, library) => `/api/stream?${q({ path, library })}`,
   fileUrl: (path, library) => `/api/file?${q({ path, library })}`,
