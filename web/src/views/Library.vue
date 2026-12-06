@@ -21,7 +21,7 @@ const selectedLibrary = computed(() => libraries.value.find(item => item.id === 
 const series = computed(() => data.value?.series || [])
 const filtered = computed(() => {
   const k = keyword.value.trim().toLowerCase()
-  const result = series.value.filter(s => !k || s.name.toLowerCase().includes(k))
+  const result = series.value.filter(s => !k || s.name.toLowerCase().includes(k) || (s.media?.title || '').toLowerCase().includes(k))
   result.sort(sort.value === 'count'
     ? (a, b) => (b.count || 0) - (a.count || 0)
     : (a, b) => a.name.localeCompare(b.name, 'zh-CN', { numeric: true }))
@@ -95,8 +95,8 @@ function openSeries(series) {
     <div v-if="loading" class="poster-grid" aria-label="正在加载媒体库" aria-busy="true"><div v-for="i in 16" :key="i"><div class="skeleton poster-skeleton" /><div class="skeleton text-skeleton" /></div></div>
     <div v-else-if="!filtered.length" class="empty">
       <div class="empty-icon"><Icon :name="keyword ? 'search' : 'folder'" :size="27" /></div>
-      <h3>{{ keyword ? '没有匹配的番剧' : selectedLibrary?.available === false ? '媒体库暂时未连接' : '这个媒体库还没有视频' }}</h3>
-      <p class="muted">{{ keyword ? '换个关键词，或切换其他媒体库。' : selectedLibrary?.available === false ? '请检查该媒体库目录是否存在，以及磁盘是否已挂载。' : '将视频放入该媒体库目录后刷新。' }}</p>
+      <h3>{{ keyword ? '没有匹配的番剧' : selectedLibrary?.available === false ? '媒体库暂时未连接' : '这个媒体库还没有已入库的作品' }}</h3>
+      <p class="muted">{{ keyword ? '换个关键词，或切换其他媒体库。' : selectedLibrary?.available === false ? '请检查该媒体库目录是否存在，以及磁盘是否已挂载。' : '请先在管理页扫描媒体库入库，或点击右上角「文件浏览」查看目录。' }}</p>
       <button v-if="keyword" class="btn small" @click="keyword = ''">清除搜索</button><button v-else class="btn small" @click="load">刷新媒体库</button>
       <p v-if="!keyword && (data?.root || selectedLibrary?.root)" class="media-root mono">{{ data?.root || selectedLibrary?.root }}</p>
     </div>

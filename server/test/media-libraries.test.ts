@@ -52,19 +52,37 @@ test('libraries are declared in code and read their roots from fixed environment
 test('libraries, media, posters and subtitles stay scoped to their configured root', async () => {
   const app = await makeApp()
   try {
-    const libraries = (await app.inject('/api/libraries')).json()
-    assert.equal(libraries.defaultLibraryId, 'bangumi')
-    assert.deepEqual(libraries.libraries.map((library) => [library.id, library.available, library.videoCount]), [
-      ['bangumi', true, null], ['movie', true, null],
+    const emptyLibraries = (await app.inject('/api/libraries')).json()
+    assert.equal(emptyLibraries.defaultLibraryId, 'bangumi')
+    assert.deepEqual(emptyLibraries.libraries.map((library) => [library.id, library.available, library.seriesCount, library.videoCount]), [
+      ['bangumi', true, 0, 0], ['movie', true, 0, 0],
     ])
-    const defaultLibrary = (await app.inject('/api/library')).json()
-    assert.equal(defaultLibrary.libraryId, 'bangumi')
+    // 媒体库列表严格从数据库读取，不扫描磁盘上的未入库目录。
+    assert.deepEqual((await app.inject('/api/library')).json().series, [])
+
     for (const [id, label] of [['bangumi', '番剧库'], ['movie', '电影库']]) {
+      const media = (await app.inject({
+        method: 'POST', url: '/api/media',
+        payload: { title: `${label}作品`, mediaType: id === 'movie' ? 'movie' : 'anime', cover: `bangumi/${id}/cover.jpg` },
+      })).json().item
+      const folder = (await app.inject({
+        method: 'POST', url: '/api/local-media',
+        payload: { libraryId: id, folderPath: 'Series', mediaId: media.id },
+      })).json().item
+      await app.inject({
+        method: 'POST', url: '/api/local-media-videos',
+        payload: { localMediaId: folder.id, mediaPath: 'episode.mp4', videoIndex: 1, sizeBytes: 12 },
+      })
+
       const library = (await app.inject(`/api/library?library=${id}`)).json()
       assert.equal(library.libraryId, id)
       assert.equal(library.libraryName, label)
+      assert.equal(library.series.length, 1)
       assert.equal(library.series[0].path, '/Series')
       assert.equal(library.series[0].libraryId, id)
+      assert.equal(library.series[0].media.cover, `bangumi/${id}/cover.jpg`)
+      assert.equal(library.series[0].count, 1)
+
       const list = (await app.inject(`/api/list?${query(id, '/Series')}`)).json()
       assert.equal(list.libraryId, id)
       assert.ok(list.items.every((item) => item.libraryId === id))
@@ -84,16 +102,14 @@ test('libraries, media, posters and subtitles stay scoped to their configured ro
       assert.equal(info.json().seriesTitle, 'Series')
       assert.equal(info.json().poster, '/Series/poster.jpg')
     }
-    const cachedLibraries = (await app.inject('/api/libraries')).json().libraries
-    assert.deepEqual(cachedLibraries.map((library) => [library.id, library.seriesCount, library.videoCount]), [
+    const populatedLibraries = (await app.inject('/api/libraries')).json().libraries
+    assert.deepEqual(populatedLibraries.map((library) => [library.id, library.seriesCount, library.videoCount]), [
       ['bangumi', 1, 1], ['movie', 1, 1],
     ])
   } finally { await app.close() }
 })
 
-test('library catalog attaches bound media and series detail exposes episode selection', async () => {
-  await fs.mkdir(path.join(roots.bangumi, 'Series', 'Season 1'), { recursive: true })
-  await fs.writeFile(path.join(roots.bangumi, 'Series', 'Season 1', 'episode 2.mkv'), 'second')
+test('library catalog and series detail read solely from the database without scanning disk', async () => {
   await fs.mkdir(path.join(roots.bangumi, 'Unbound'), { recursive: true })
   await fs.writeFile(path.join(roots.bangumi, 'Unbound', '01.mp4'), 'unbound')
   const app = await makeApp()
@@ -107,26 +123,47 @@ test('library catalog attaches bound media and series detail exposes episode sel
     const folderItem = folder.json().item
     const video = await app.inject({
       method: 'POST', url: '/api/local-media-videos',
-      payload: { localMediaId: folderItem.id, mediaPath: 'episode.mp4', videoIndex: 1, coverPath: 'local-media/1/cover.jpg' },
+      payload: { localMediaId: folderItem.id, mediaPath: 'episode.mp4', videoIndex: 1, coverPath: 'local-media/1/cover.jpg', sizeBytes: 1024, mtimeMs: 12345 },
     })
     assert.equal(video.statusCode, 201)
     const extra = await app.inject({
       method: 'POST', url: '/api/local-media-videos',
       payload: {
         localMediaId: folderItem.id, mediaPath: 'Season 1/episode 2.mkv', videoIndex: 2.5, videoType: 'extra',
-        durationMs: 720000, width: 1920, height: 1080, frameCount: 17280,
+        durationMs: 720000, width: 1920, height: 1080, frameCount: 17280, sizeBytes: 2048, mtimeMs: 23456,
       },
     })
     assert.equal(extra.statusCode, 201)
 
+    // 即使磁盘上不存在对应目录（例如 NAS 离线），仍能从数据库正常返回作品列表、封面与剧集详情。
+    const offlineMedia = (await app.inject({
+      method: 'POST', url: '/api/media',
+      payload: { title: '离线作品', mediaType: 'anime', season: 1, episodeCount: 12 },
+    })).json().item
+    const offlineFolder = (await app.inject({
+      method: 'POST', url: '/api/local-media',
+      payload: { libraryId: 'bangumi', folderPath: 'OfflineAnime/SubGroup', mediaId: offlineMedia.id },
+    })).json().item
+    await app.inject({
+      method: 'POST', url: '/api/local-media-videos',
+      payload: { localMediaId: offlineFolder.id, mediaPath: 'ep01.mkv', videoIndex: 1, coverPath: 'local-media/2/ep01.jpg', sizeBytes: 4096 },
+    })
+
     const catalog = (await app.inject('/api/library?library=bangumi')).json()
+    assert.equal(catalog.available, true)
+    assert.equal(catalog.series.length, 2)
     const bound = catalog.series.find((series) => series.path === '/Series')
     assert.equal(bound.media.id, media.id)
     assert.equal(bound.media.title, '绑定作品')
+    assert.equal(bound.media.cover, 'bangumi/1/cover.jpg')
     assert.equal(bound.mediaCount, 1)
-    const unbound = catalog.series.find((series) => series.path === '/Unbound')
-    assert.equal(unbound.media, null)
-    assert.equal(unbound.mediaCount, 0)
+    assert.equal(bound.count, 2)
+    const offline = catalog.series.find((series) => series.path === '/OfflineAnime')
+    assert.equal(offline.media.title, '离线作品')
+    assert.equal(offline.localCover, 'local-media/2/ep01.jpg')
+    assert.equal(offline.count, 1)
+    // 磁盘上未入库的 Unbound 不会被扫描出来。
+    assert.equal(catalog.series.find((series) => series.path === '/Unbound'), undefined)
 
     const detail = (await app.inject(`/api/library/series?${new URLSearchParams({ library: 'bangumi', path: '/Series' })}`)).json()
     assert.equal(detail.media[0].title, '绑定作品')
@@ -137,6 +174,7 @@ test('library catalog attaches bound media and series detail exposes episode sel
     assert.equal(detail.videos.find((video) => video.name === 'episode.mp4').coverPath, 'local-media/1/cover.jpg')
     assert.equal(detail.videos.find((video) => video.name === 'episode.mp4').videoType, 'main')
     assert.equal(detail.videos.find((video) => video.name === 'episode.mp4').videoIndex, 1)
+    assert.equal(detail.videos.find((video) => video.name === 'episode.mp4').size, 1024)
     const extraVideo = detail.videos.find((video) => video.name === 'episode 2.mkv')
     assert.equal(extraVideo.videoType, 'extra')
     assert.equal(extraVideo.videoIndex, 2.5)
@@ -145,11 +183,13 @@ test('library catalog attaches bound media and series detail exposes episode sel
     assert.equal(extraVideo.height, 1080)
     assert.equal(extraVideo.frameCount, 17280)
 
-    const unboundDetail = (await app.inject(`/api/library/series?${new URLSearchParams({ library: 'bangumi', path: '/Unbound' })}`)).json()
-    assert.equal(unboundDetail.media.length, 0)
-    assert.equal(unboundDetail.videos.length, 1)
-    assert.equal(unboundDetail.videos[0].mediaId, null)
+    const offlineDetail = (await app.inject(`/api/library/series?${new URLSearchParams({ library: 'bangumi', path: '/OfflineAnime' })}`)).json()
+    assert.equal(offlineDetail.media[0].title, '离线作品')
+    assert.equal(offlineDetail.videos.length, 1)
+    assert.equal(offlineDetail.videos[0].path, '/OfflineAnime/SubGroup/ep01.mkv')
+    assert.equal(offlineDetail.videos[0].coverPath, 'local-media/2/ep01.jpg')
 
+    assert.equal((await app.inject(`/api/library/series?${new URLSearchParams({ library: 'bangumi', path: '/Unbound' })}`)).statusCode, 404)
     assert.equal((await app.inject('/api/library/series?library=bangumi')).statusCode, 400)
     assert.equal((await app.inject(`/api/library/series?${new URLSearchParams({ library: 'bangumi', path: '/No' })}`)).statusCode, 404)
     assert.equal((await app.inject(`/api/library/series?${new URLSearchParams({ library: 'bangumi', path: '/Series', x: '1' })}`)).statusCode, 400)

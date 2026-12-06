@@ -44,7 +44,9 @@ const records = computed(() => progress.value.filter(item => item.path).map(item
   return {
     ...item, libraryId, seriesPath, seriesTitle, episodeLabel, time, duration,
     catalogPath: matched?.path || '',
-    cover: matched?.media?.cover ? mediaCoverUrl(matched.media.cover, libraryId) : '',
+    cover: matched?.media?.cover
+      ? mediaCoverUrl(matched.media.cover, libraryId)
+      : matched?.localCover ? mediaCoverUrl(matched.localCover, libraryId) : '',
     poster: item.poster || matched?.poster || '',
     sourceName: source?.name || item.libraryName || libraryId || '媒体库',
     sourceUnavailable: sourcesLoaded.value && (!source || source.available === false),
