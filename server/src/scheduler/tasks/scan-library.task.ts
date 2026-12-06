@@ -6,6 +6,8 @@ export interface ScanTaskResult {
   classified: number
   synced: number
   deferred: number
+  episodesParsed: number
+  episodesFailed: number
   danmakuLinked: number
   danmakuFailed: number
   visited: number

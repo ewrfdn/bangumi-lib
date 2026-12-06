@@ -133,6 +133,7 @@ export interface LocalMediaVideo {
   sizeBytes: number | null
   mtimeMs: number | null
   missing: boolean
+  episodeParsed: boolean
   createdAt: number
   updatedAt: number
 }

@@ -38,6 +38,7 @@ import { registerAssetsController } from './controller/assets.controller.ts'
 import { registerAgentChatController } from './controller/agent-chat.controller.ts'
 import { AgentManager } from './agent/AgentManager.ts'
 import { BangumiAgent } from './agent/agents/bangumi.agent.ts'
+import { EpisodeAgent } from './agent/agents/episode.agent.ts'
 import { DanmakuAgent } from './agent/agents/danmaku.agent.ts'
 import { ChatAgent } from './agent/agents/chat.agent.ts'
 import { runPiAgent, runPiAgentWithTools } from './agent/pi.runtime.ts'
@@ -155,6 +156,7 @@ export async function createApp(options: CreateAppOptions = {}) {
     services, models: database.catalog, mediaSync: services.mediaSync,
     search: services.search, searchSettings: services.searchSettings,
   }))
+  services.agentManager.register(new EpisodeAgent(database.catalog))
   services.agentManager.register(new DanmakuAgent(services.danmaku, database.catalog))
   services.agentManager.register(new ChatAgent({
     services, models: database.catalog, settings, logger: app.log,

@@ -72,8 +72,8 @@
 可填写 `coverPath`、`sizeBytes`、`mtimeMs`、`width`、`height`、`frameCount`、`missing`。`mediaPath` 相对于本地目录，允许子目录，拒绝绝对路径及目录穿越。
 扫描已绑定目录时会抽取视频中间帧生成 480p JPEG，`coverPath` 保存为相对 `DATA_DIR` 的 `local-media/<localMediaId>/<hash>.jpg`，通过 `/assets/local-media/...` 提供；生成失败时保持可空。
 扫描同时用 ffprobe 写入 `durationMs`、`width`、`height`、`frameCount`，便于归档和人工核对片源；已有且未变化的视频不重复探测。
-`videoType` 由扫描根据媒体的 Bangumi `episodeCount` 自动判定：集号为 1..总集数的整数且在正片目录中的视频为 `main`；`特典/SP/PV/CM/NCOP/NCED` 等目录、超出总集数或 11.5 这类非整数集号为 `extra`。番外建议使用 `12.5` 这类排在本季之后的 `videoIndex`；Agent 可用 `update_videos` 工具修正自动分类。不同内容不能使用同一影视和集号。
-`GET` 支持 `mediaId`、`localMediaId`、`videoType`、`missing=true/false` 和 `q`。
+`videoType` 与 `videoIndex` 由 `EpisodeAgent` 读取目录路径、文件名、大小和时长主导解析（不再使用正则），解析完成后写入 `episodeParsed=true`；`syncVideos` 仅给新入库视频分配临时顺序集号（`episodeParsed=false`），不再覆盖已解析或人工编辑过的记录。番外建议使用排在本季之后的 `videoIndex`（如 `12.01`）；人工或 Agent 也可通过 `PATCH /api/local-media-videos/:id` 或 `update_videos` 修正，传 `episodeParsed=false` 可重新排队由 Agent 解析。不同内容不能使用同一影视和集号。
+`GET` 支持 `mediaId`、`localMediaId`、`videoType`、`missing=true/false`、`episodeParsed=true/false` 和 `q`。
 这些接口仅保存 / 删除索引记录，不读取、移动或删除磁盘上的视频文件；实际播放时仍需校验文件路径。
 
 ## 观看历史

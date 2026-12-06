@@ -56,6 +56,7 @@ CREATE TABLE local_media_video (
   size_bytes INTEGER NOT NULL DEFAULT 0 CHECK (size_bytes >= 0),
   mtime_ms INTEGER NOT NULL,
   missing INTEGER NOT NULL DEFAULT 0 CHECK (missing IN (0, 1)),
+  episode_parsed INTEGER NOT NULL DEFAULT 0 CHECK (episode_parsed IN (0, 1)),
   created_at INTEGER NOT NULL,
   updated_at INTEGER NOT NULL,
   FOREIGN KEY (local_media_id, media_id) REFERENCES local_media(id, media_id) ON DELETE RESTRICT,

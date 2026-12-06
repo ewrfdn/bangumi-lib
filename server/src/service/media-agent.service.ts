@@ -2,6 +2,7 @@ import type { AgentManager } from '../agent/AgentManager.ts'
 import type { AgentRunResult } from '../agent/types.ts'
 import type { BangumiAgentContext } from '../agent/agents/bangumi.agent.ts'
 import type { DanmakuAgentContext } from '../agent/agents/danmaku.agent.ts'
+import type { EpisodeAgentContext } from '../agent/agents/episode.agent.ts'
 import type { AiConfig } from '../types.ts'
 
 /**
@@ -9,6 +10,8 @@ import type { AiConfig } from '../types.ts'
  * 媒体库必须带根目录，工具要用它解析相对路径。
  */
 export type MediaAgentContext = BangumiAgentContext & { signal?: AbortSignal }
+export type EpisodeParseAgentContext = EpisodeAgentContext & { signal?: AbortSignal }
+export type EpisodeParseAgentResult = AgentRunResult & { toolFailed?: boolean }
 export type DanmakuScanAgentContext = DanmakuAgentContext & { signal?: AbortSignal }
 export type DanmakuScanAgentResult = AgentRunResult & { toolFailed?: boolean }
 
@@ -20,6 +23,7 @@ interface AiSettingsLike {
 export interface MediaAgentService {
   enabled(): boolean
   classify(context: MediaAgentContext): Promise<AgentRunResult>
+  parseEpisodes(context: EpisodeParseAgentContext): Promise<EpisodeParseAgentResult>
   associateDanmaku(context: DanmakuScanAgentContext): Promise<DanmakuScanAgentResult>
 }
 
@@ -39,6 +43,14 @@ export function createMediaAgentService({ aiSettings, agents }: MediaAgentDepend
     },
     classify(context: MediaAgentContext): Promise<AgentRunResult> {
       return agents.run('bangumi', context, { signal: context.signal })
+    },
+    async parseEpisodes(context: EpisodeParseAgentContext): Promise<EpisodeParseAgentResult> {
+      let toolFailed = false
+      const result = await agents.run('episode', context, {
+        signal: context.signal,
+        onEvent(event) { if (event.type === 'tool_end' && event.isError) toolFailed = true },
+      })
+      return { ...result, toolFailed }
     },
     async associateDanmaku(context: DanmakuScanAgentContext): Promise<DanmakuScanAgentResult> {
       let toolFailed = false

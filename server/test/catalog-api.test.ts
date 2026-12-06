@@ -31,7 +31,7 @@ async function seed(app) {
   return { media, folder, video }
 }
 
-test('v3 upgrades to v8 without changing legacy history, sessions or encrypted settings; catalog survives restart', async () => {
+test('v3 upgrades to v9 without changing legacy history, sessions or encrypted settings; catalog survives restart', async () => {
   const filename = path.join(temporary, 'upgrade.sqlite')
   // An actual v3 schema, independent of the new createDatabase migration code.
   const old = new Database(filename)
@@ -45,14 +45,14 @@ test('v3 upgrades to v8 without changing legacy history, sessions or encrypted s
   old.close()
   const migrated = createDatabase(filename)
   try {
-    assert.equal(migrated.info().schemaVersion, 8)
+    assert.equal(migrated.info().schemaVersion, 9)
     assert.ok(migrated.findSession('token', 'secret', 1))
     assert.equal(migrated.getSetting('ai-config').value, 'encrypted-old-value')
   } finally { migrated.close() }
   let app = await application({ dbPath: filename })
   let media
   try {
-    assert.equal(app.database.info().schemaVersion, 8)
+    assert.equal(app.database.info().schemaVersion, 9)
     assert.equal(app.database.getProgress('/missing.mp4').time, 12)
     assert.equal(app.database.getSetting('ai-config').value, 'encrypted-old-value')
     // Avoid loading the deliberately opaque old AI value through the AI service.
@@ -65,7 +65,7 @@ test('v3 upgrades to v8 without changing legacy history, sessions or encrypted s
   } finally { await app.close() }
   const check = new Database(filename, { readonly: true })
   try {
-    assert.equal(check.pragma('user_version', { simple: true }), 8)
+    assert.equal(check.pragma('user_version', { simple: true }), 9)
     assert.equal(check.pragma('foreign_key_check').length, 0)
     assert.deepEqual(check.pragma('table_info(media_tracks)').filter(c => c.pk).sort((a, b) => a.pk - b.pk).map(c => c.name), ['media_id', 'video_index'])
   } finally { check.close() }
@@ -118,7 +118,7 @@ test('v4 adds nullable source fields without losing existing media and preserves
     assert.equal(cleared.dataSourceUrl, null)
     const created = (await request(app, 'POST', '/api/media', { title: '新影视', dataSource: 'TMDB', dataSourceUrl: 'https://www.themoviedb.org/movie/123' }, 201)).item
     assert.equal(created.dataSource, 'TMDB')
-    assert.equal(app.database.info().schemaVersion, 8)
+    assert.equal(app.database.info().schemaVersion, 9)
   } finally { await app.close() }
 })
 
@@ -163,6 +163,13 @@ test('metadata, local folders and video CRUD round-trip JSON and preserve associ
     assert.match(folder.folderHash, /^[a-f0-9]{64}$/)
     assert.equal(video.mediaId, media.id)
     assert.equal(video.missing, false)
+    assert.equal(video.episodeParsed, true)
+    const resetParse = (await request(app, 'PATCH', `/api/local-media-videos/${video.id}`, { episodeParsed: false })).item
+    assert.equal(resetParse.episodeParsed, false)
+    const manualEdit = (await request(app, 'PATCH', `/api/local-media-videos/${video.id}`, { videoIndex: 2 })).item
+    assert.equal(manualEdit.videoIndex, 2)
+    assert.equal(manualEdit.episodeParsed, true)
+    await request(app, 'PATCH', `/api/local-media-videos/${video.id}`, { videoIndex: 1 })
     const edited = (await request(app, 'PATCH', `/api/media/${media.id}`, { season: 2, rating: 9.5, airedOn: '2026-10-01', tags: ['科幻', '科幻'] })).item
     assert.equal(edited.season, 2)
     assert.deepEqual(edited.tags, ['科幻'])

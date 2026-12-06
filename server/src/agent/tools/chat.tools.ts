@@ -101,7 +101,8 @@ export function createChatTools({ services, models, settings, logger }: ChatTool
   }
 
   const videoSummary = (video: LocalMediaVideo) => ({
-    videoId: video.id, title: video.title, index: video.videoIndex, path: video.mediaPath,
+    videoId: video.id, title: video.title, type: video.videoType, index: video.videoIndex,
+    episodeParsed: video.episodeParsed, path: video.mediaPath,
     missing: video.missing, sizeBytes: video.sizeBytes, durationMs: video.durationMs, coverPath: video.coverPath,
   })
 

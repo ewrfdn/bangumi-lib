@@ -80,7 +80,7 @@ test('cover generation failure does not fail the video sync', async () => {
   assert.equal(videos[0].coverPath, null)
 })
 
-test('binding classifies main episodes and specials from the Bangumi episode count', async () => {
+test('binding stores provisional sequential indices and never overwrites agent-parsed classifications', async () => {
   const mediaSync = createMediaSyncService({
     models, settings: config, localMediaService: localMedia,
     videoCover: { async ensure(_abs, localMediaId, mediaPath) { return `local-media/${localMediaId}/${mediaPath}.jpg` } },
@@ -89,17 +89,23 @@ test('binding classifies main episodes and specials from the Bangumi episode cou
   await mediaSync.bindFolder({ libraryId: 'bangumi', relPath: 'Classified', mediaId: media.id })
   const binding = mediaSync.findBinding('bangumi', 'Classified')
   const videos = models.videos.list({ limit: 20, offset: 0, filters: { localMediaId: binding.id } }).items
-  assert.deepEqual(videos.map((video) => [video.mediaPath, video.videoType, video.videoIndex]), [
-    ['01.mp4', 'main', 1],
-    ['02.mp4', 'main', 2],
-    ['11.5.mp4', 'extra', 2.01],
-    ['特典/NCOP.mp4', 'extra', 2.02],
+  assert.deepEqual(videos.map((video) => [video.mediaPath, video.videoType, video.videoIndex, video.episodeParsed]), [
+    ['01.mp4', 'main', 1, false],
+    ['02.mp4', 'main', 2, false],
+    ['11.5.mp4', 'main', 3, false],
+    ['特典/NCOP.mp4', 'main', 4, false],
   ])
 
-  // 旧记录即使被误标为正片，下一次扫描也会按新的总集数规则修正。
-  models.videos.update({ id: videos[2].id }, { videoType: 'main', videoIndex: 3 })
+  // Agent 解析后写入的结果，在下一次同步时必须原样保留，不能再被正则覆盖。
+  models.videos.update({ id: videos[2].id }, { videoType: 'extra', videoIndex: 2.01, episodeParsed: true })
+  models.videos.update({ id: videos[3].id }, { videoType: 'extra', videoIndex: 2.02, episodeParsed: true })
   await mediaSync.syncVideos(binding)
-  const fixed = models.videos.find({ id: videos[2].id })
-  assert.equal(fixed.videoType, 'extra')
-  assert.equal(fixed.videoIndex, 2.01)
+  const keptRecap = models.videos.find({ id: videos[2].id })
+  const keptExtra = models.videos.find({ id: videos[3].id })
+  assert.equal(keptRecap.videoType, 'extra')
+  assert.equal(keptRecap.videoIndex, 2.01)
+  assert.equal(keptRecap.episodeParsed, true)
+  assert.equal(keptExtra.videoType, 'extra')
+  assert.equal(keptExtra.videoIndex, 2.02)
+  assert.equal(keptExtra.episodeParsed, true)
 })

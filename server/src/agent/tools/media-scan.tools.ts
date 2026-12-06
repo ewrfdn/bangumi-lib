@@ -75,6 +75,7 @@ export function createMediaScanTools({ library, services, models, mediaSync, log
   }
   const videoBrief = (video: LocalMediaVideo) => ({
     id: video.id, path: video.mediaPath, index: video.videoIndex, type: video.videoType,
+    episodeParsed: video.episodeParsed,
     coverPath: video.coverPath, durationMs: video.durationMs,
     width: video.width, height: video.height, frameCount: video.frameCount,
   })
@@ -118,6 +119,7 @@ export function createMediaScanTools({ library, services, models, mediaSync, log
           bound: true, path: rel, localMediaId: binding.id, media: mediaSummary(media),
           videos: videos.map((video) => ({
             id: video.id, path: video.mediaPath, index: video.videoIndex, type: video.videoType,
+            episodeParsed: video.episodeParsed,
             missing: video.missing, coverPath: video.coverPath, durationMs: video.durationMs,
             width: video.width, height: video.height, frameCount: video.frameCount,
           })),
@@ -306,6 +308,7 @@ export function createMediaScanTools({ library, services, models, mediaSync, log
             patch.videoIndex = value
           }
           if (!Object.keys(patch).length) fail('没有需要更新的字段')
+          patch.episodeParsed = true
           const row = models.videos.update({ id: video.id }, patch)
           if (row) updated.push(videoBrief(row))
         }

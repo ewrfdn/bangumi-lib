@@ -6,11 +6,16 @@ import type { CatalogModels } from '../model/catalog.model.ts'
 import type { DanmakuModel } from '../model/danmaku.model.ts'
 import type { AppConfig, LibraryId, Logger, LocalMedia, Model } from '../types.ts'
 import type { LibFolderService, ScanFolderChange } from './lib-folder.service.ts'
-import type { DanmakuScanAgentContext, DanmakuScanAgentResult, MediaAgentContext } from './media-agent.service.ts'
+import type {
+  DanmakuScanAgentContext, DanmakuScanAgentResult,
+  EpisodeParseAgentContext, EpisodeParseAgentResult, MediaAgentContext,
+} from './media-agent.service.ts'
 
 /** 本层是否有可直接入库的视频文件（字幕/图片/压缩包不算）。 */
 const hasDirectVideo = (entries: ScanFolderChange['entries']): boolean =>
   entries.items.some((item) => item.kind === 'file' && typeof item.ext === 'string' && VIDEO_EXTS.has(`.${item.ext.toLowerCase()}`))
+const EPISODE_PARSE_BATCH_SIZE = 40
+const EPISODE_PARSE_RETRY_MS = 60 * 60 * 1000
 const DANMAKU_SEARCH_RETRY_MS = 60 * 60 * 1000
 
 function* listAll<T>(model: Model<T>, filters: Record<string, unknown>): Iterable<T> {
@@ -23,10 +28,11 @@ function* listAll<T>(model: Model<T>, filters: Record<string, unknown>): Iterabl
   }
 }
 
-/** 扫描服务依赖的 Agent 能力；与 media-agent.service 的 classify 参数一一对应。 */
+/** 扫描服务依赖的 Agent 能力；与 media-agent.service 的方法一一对应。 */
 export interface ScanAgent {
   enabled(): boolean
   classify(context: MediaAgentContext): Promise<AgentRunResult>
+  parseEpisodes?(context: EpisodeParseAgentContext): Promise<EpisodeParseAgentResult>
   associateDanmaku?(context: DanmakuScanAgentContext): Promise<DanmakuScanAgentResult>
 }
 
@@ -51,6 +57,8 @@ export interface LibraryScanSummary {
   visited: number
   changed: number
   failed: number
+  episodesParsed: number
+  episodesFailed: number
   danmakuLinked: number
   danmakuFailed: number
   missing: number
@@ -76,6 +84,7 @@ export interface ScanServiceDependencies {
  * Agent 未启用时只做确定性同步，并把待分类目录留到下一次扫描。
  */
 export function createScanService({ libFolderService, mediaSync, models, settings, mediaAgent, danmaku, logger }: ScanServiceDependencies): ScanService {
+  const completedEpisodeParses = new Map<number, { fingerprint: string; retryAt: number }>()
   const completedDanmakuSearches = new Map<number, { fingerprint: string; retryAt: number }>()
   /**
    * 查出当前目录所有已绑定的祖先目录（从浅到深）。
@@ -107,7 +116,10 @@ export function createScanService({ libFolderService, mediaSync, models, setting
   async function scanLibrary(libraryId: LibraryId, { maxDepth = 4, force = false, signal }: ScanLibraryOptions = {}): Promise<LibraryScanSummary> {
     const startedAt = Date.now()
     const library = settings.getLibrary(libraryId)
-    const summary = { libraryId: library.id, classified: 0, synced: 0, deferred: 0, failed: 0, danmakuLinked: 0, danmakuFailed: 0 }
+    const summary = {
+      libraryId: library.id, classified: 0, synced: 0, deferred: 0, failed: 0,
+      episodesParsed: 0, episodesFailed: 0, danmakuLinked: 0, danmakuFailed: 0,
+    }
     const syncedBindings = new Set<number>()
 
     const result = await libFolderService.scan(library.id, {
@@ -167,6 +179,93 @@ export function createScanService({ libFolderService, mediaSync, models, setting
       }
     }
 
+    // 剧集类型与集号由 EpisodeAgent 主导解析；放在弹幕关联之前，确保弹幕只匹配已核实的集号。
+    if (mediaAgent?.parseEpisodes && mediaAgent.enabled()) {
+      const now = Date.now()
+      for (const [id, state] of completedEpisodeParses) {
+        if (state.retryAt <= now) completedEpisodeParses.delete(id)
+      }
+      const byPathOrder = (left: { mediaPath: string }, right: { mediaPath: string }): number =>
+        left.mediaPath.localeCompare(right.mediaPath, 'zh-CN', { numeric: true })
+      const toAgentVideo = (video: {
+        id: number; mediaPath: string; videoType: string; videoIndex: number; sizeBytes: number | null; durationMs: number | null
+      }) => ({
+        id: video.id, mediaPath: video.mediaPath, videoType: video.videoType,
+        videoIndex: video.videoIndex, sizeBytes: video.sizeBytes, durationMs: video.durationMs,
+      })
+
+      for (const binding of bindings) {
+        if (signal?.aborted) throw new HttpError(499, '扫描已取消', 'CANCELLED')
+        if (!syncedBindings.has(binding.id)) continue
+        const media = models.media.find({ id: binding.mediaId })
+        if (!media) continue
+
+        const pendingAll = [...listAll(models.videos, { localMediaId: binding.id, missing: false })]
+          .filter((video) => !video.episodeParsed)
+          .sort(byPathOrder)
+        if (!pendingAll.length) continue
+
+        const fingerprintOf = (rows: typeof pendingAll): string => JSON.stringify([
+          media.id, media.updatedAt, rows.map((video) => [video.id, video.mediaPath, video.mtimeMs]),
+        ])
+        const initialFingerprint = fingerprintOf(pendingAll)
+        if (!force && completedEpisodeParses.get(binding.id)?.fingerprint === initialFingerprint) continue
+        completedEpisodeParses.delete(binding.id)
+
+        const { id, title, mediaType, season, episodeCount, airedOn, attribute } = media
+        let hadError = false
+        let hadToolFailure = false
+
+        for (let offset = 0; offset < pendingAll.length; offset += EPISODE_PARSE_BATCH_SIZE) {
+          if (signal?.aborted) throw new HttpError(499, '扫描已取消', 'CANCELLED')
+          const batch = pendingAll.slice(offset, offset + EPISODE_PARSE_BATCH_SIZE)
+          const existing = [...listAll(models.videos, { localMediaId: binding.id, missing: false })]
+            .filter((video) => video.episodeParsed)
+            .sort(byPathOrder)
+
+          let toolFailed = false
+          try {
+            const outcome = await mediaAgent.parseEpisodes({
+              media: { id, title, mediaType, season, episodeCount, airedOn, attribute },
+              localMediaId: binding.id,
+              folderPath: binding.folderPath,
+              existingVideos: existing.map(toAgentVideo),
+              pendingVideos: batch.map(toAgentVideo),
+              signal,
+            })
+            toolFailed = Boolean(outcome?.toolFailed)
+          } catch (error) {
+            if (signal?.aborted) throw new HttpError(499, '扫描已取消', 'CANCELLED')
+            hadError = true
+            summary.episodesFailed += 1
+            logger?.warn?.({ library: library.id, folder: binding.folderPath, error: (error as Error).message }, '自动解析剧集集数失败')
+            break
+          }
+
+          if (signal?.aborted) throw new HttpError(499, '扫描已取消', 'CANCELLED')
+          const parsedInBatch = batch.filter((video) => models.videos.find({ id: video.id })?.episodeParsed).length
+          summary.episodesParsed += parsedInBatch
+          if (toolFailed && parsedInBatch < batch.length) {
+            hadToolFailure = true
+            summary.episodesFailed += 1
+          }
+          if (parsedInBatch === 0) break
+        }
+
+        if (!hadError && !hadToolFailure) {
+          const remaining = [...listAll(models.videos, { localMediaId: binding.id, missing: false })]
+            .filter((video) => !video.episodeParsed)
+            .sort(byPathOrder)
+          if (remaining.length) {
+            completedEpisodeParses.set(binding.id, {
+              fingerprint: fingerprintOf(remaining),
+              retryAt: Date.now() + EPISODE_PARSE_RETRY_MS,
+            })
+          }
+        }
+      }
+    }
+
     if (danmaku && mediaAgent?.associateDanmaku && mediaAgent.enabled()) {
       const now = Date.now()
       for (const [id, search] of completedDanmakuSearches) {
@@ -179,7 +278,7 @@ export function createScanService({ libFolderService, mediaSync, models, setting
         if (media?.mediaType !== 'anime') continue
 
         const episodes = [...listAll(models.videos, { localMediaId: binding.id, videoType: 'main', missing: false })]
-          .filter(video => Number.isSafeInteger(video.videoIndex) && video.videoIndex > 0 && !danmaku.listByEpisode(video.id).length)
+          .filter(video => video.episodeParsed && Number.isSafeInteger(video.videoIndex) && video.videoIndex > 0 && !danmaku.listByEpisode(video.id).length)
           .map(video => ({ id: video.id, number: video.videoIndex, title: video.title }))
         if (!episodes.length) continue
 

@@ -177,6 +177,7 @@ test('media scan tools expose and correct video type/index for ambiguous folders
   const after = await run('get_folder_binding', { path: 'Editable' })
   assert.equal(after.videos[0].type, 'extra')
   assert.equal(after.videos[0].index, 12.5)
+  assert.equal(after.videos[0].episodeParsed, true)
 })
 
 test('a disabled agent defers new folders instead of marking them processed', async () => {
@@ -205,7 +206,7 @@ test('post-scan danmaku uses final catalog videos, preserves existing links and 
     return models.localMedia.create({ folderName: title, folderPath: title, folderHash: title, libraryId, mediaId: media.id })
   }
   function makeVideo(binding, videoIndex, fields = {}) {
-    return models.videos.create({ title: `EP${videoIndex}`, videoIndex, videoType: 'main', missing: false, mediaPath: `${videoIndex}.mkv`, mediaId: binding.mediaId, localMediaId: binding.id, mtimeMs: 0, ...fields })
+    return models.videos.create({ title: `EP${videoIndex}`, videoIndex, videoType: 'main', missing: false, episodeParsed: true, mediaPath: `${videoIndex}.mkv`, mediaId: binding.mediaId, localMediaId: binding.id, mtimeMs: 0, ...fields })
   }
   const existing = makeBinding('Existing')
   const flaky = makeBinding('Flaky')
@@ -215,6 +216,7 @@ test('post-scan danmaku uses final catalog videos, preserves existing links and 
   const linked = makeVideo(existing, 1)
   const retried = makeVideo(flaky, 1)
   const unmatched = makeVideo(noMatch, 1)
+  makeVideo(existing, 9, { episodeParsed: false })
   makeVideo(existing, 10, { missing: true })
   makeVideo(existing, 11, { videoType: 'extra' })
   makeVideo(existing, 11.5)

@@ -132,7 +132,7 @@ data/bangumi/<subjectId>/
 | `crawl_bangumi` | 写 | 抓取并存图、建/更新 media，幂等 |
 | `create_media_from_folder` | 写 | 未匹配时按文件夹名建 media 并标记待确认 |
 | `update_media` | 写 | 编辑白名单字段 |
-| `sync_local_media` | 写 | 建 local_media 并由服务端递归收集视频；按 Bangumi 总集数自动分正片/番外；消失标 missing |
+| `sync_local_media` | 写 | 建 local_media 并由服务端递归收集视频（新文件标记 `episode_parsed=0` 待解析）；消失标 missing |
 | `inspect_video` | 写 | ffprobe 读取时长/分辨率/帧数并归档到 local_media_video |
 | `screenshot_video` | 写 | 截取视频中间帧并写入该视频记录 |
 | `update_videos` | 写 | 批量修正视频 `video_type` / `video_index` |
@@ -153,9 +153,9 @@ data/bangumi/<subjectId>/
 
 模型只负责判断和选择；视频清单、路径解析、幂等写入都由服务端完成。目录已在 `local_media` 且影视有 `data_source` 时，扫描直接同步视频，不进入模型。子目录如果已被**祖先目录**的绑定覆盖，也不再单独交给 Agent（祖先绑定会递归同步视频，重复绑定会让同一作品出现多条 `local_media` 和重复视频）。AI 未启用时新目录记为 `failed`，下次扫描重试，不会被误标为已处理。
 
-`sync_local_media` 会依据媒体的 `episode_count` 自动区分正片和番外：1..总集数的整数集号、且不带 `特典/SP/PV/CM/NCOP` 等标记的是正片；其余为番外。Agent 发现自动分类不符合实际时，用 `update_videos` 批量修正；`inspect_video` / `screenshot_video` 可读取归档片源信息或补封面。
+`sync_local_media` 只负责递归收集视频文件并入库（不做正则集号解析），已有记录的 `video_type` / `video_index` 不会被同步覆写；绑定完成后，扫描流程会自动调用专职的 `EpisodeAgent`（`save_video_episodes` 工具，40 条/批）读取文件名、目录结构、大小与时长，为所有 `episode_parsed = 0` 的视频判定正片/番外与集号，再把已确认的正片交给弹幕关联 Agent。`BangumiAgent` 需要直接修正时仍可用 `update_videos`，`inspect_video` / `screenshot_video` 可读取归档片源信息或补封面。
 
-`sync_local_media` 换绑影视时，`local_media` 与 `local_media_video` 的复合外键在同一事务内一起迁移（`defer_foreign_keys`）。
+`sync_local_media` 换绑影视时，`local_media` 与 `local_media_video` 的复合外键在同一事务内一起迁移（`defer_foreign_keys`），并重置 `episode_parsed = 0` 以便按新影视重新解析集号。
 
 ### 7.1 搜索兜底与重试
 

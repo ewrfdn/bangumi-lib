@@ -4,7 +4,7 @@ import { useRouter } from 'vue-router'
 import Poster from '../components/Poster.vue'
 import Icon from '../components/Icon.vue'
 import EpisodeDanmakuSources from '../components/EpisodeDanmakuSources.vue'
-import { api, fmtSize, mediaCoverUrl, mediaSourceLabel, mediaTypeLabel, parseEpisode } from '../api'
+import { api, fmtSize, mediaCoverUrl, mediaSourceLabel, mediaTypeLabel } from '../api'
 
 const props = defineProps({
   path: { type: String, default: '' },
@@ -110,7 +110,10 @@ function groupTitle(group) {
 }
 function episodeNumber(video, index) {
   if (video.videoType === 'extra') return `番外 ${String(index + 1).padStart(2, '0')}`
-  const parsed = Number(video.videoIndex) || parseEpisode(video.name).episode
+  const parsed = Number(video.videoIndex)
+  if (video.episodeParsed && Number.isInteger(parsed) && parsed >= 0 && parsed < 1000) {
+    return String(parsed).padStart(2, '0')
+  }
   const value = Number.isInteger(parsed) && parsed > 0 && parsed < 1000 ? parsed : index + 1
   return String(value).padStart(2, '0')
 }

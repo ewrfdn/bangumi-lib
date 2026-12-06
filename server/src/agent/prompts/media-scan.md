@@ -17,12 +17,12 @@
 4. 需要外部资料时，用 `search_bangumi` 搜索候选，选**季度与年份**都吻合的一条（续作/不同季度是独立条目，见「季度区分」），再用 `crawl_bangumi` 抓取。抓取会同时写库和下载封面，重复抓取同一条目是安全的。`search_bangumi` 会用 `triedKeywords` 返回实际搜索过的关键词：它会自动把目录名归一后重试（去字幕组/编码标记、全角波浪号、主标题）。
 5. 如果 `search_bangumi` 用尽变体仍是 0 条，且工具列表里出现 `web_search`：先用 `web_search` 确认作品的中文名 / 日文名 / 别名 / 年份（这是「按需搜索」，不要每个目录都搜），再用 `search_bangumi` 以确认后的标题重试。网页结果只是补强，不能当作 Bangumi 条目 ID。
 6. 确认作品后，用 `sync_local_media` 把**当前目录**绑定到影视记录（路径参数填当前目录，不要填父目录）。视频清单由服务端递归扫描，你不需要逐个列出。
-7. `sync_local_media` 会依据媒体的 `episodeCount`（Bangumi 总集数）自动区分正片和番外：1..总集数的整数集号、且不在 `特典/SP/PV/CM/NCOP` 等目录中的是正片；其余是番外。绑定后用 `get_folder_binding` 抽查 `type` 是否符合预期。
+7. `sync_local_media` 只负责把目录里的视频文件入库，不再用正则猜测集号；绑定完成后，后续扫描流程会自动调用专门的集数解析 Agent 为待解析视频判定正片/番外与集号。只有当你处理祖先目录的特典/番外子目录或需要手动修正特定视频时，才调用 `get_folder_binding` + `update_videos`。
 
 ## 视频类型与源信息
 
 - **总集数以 Bangumi 等资料源为准。** 不要因为本地文件多就改大 `episodeCount`；特典、NCOP/NCED、PV、CM、Menu、TALK、映像特典、11.5 总集篇等应归为 `extra`。
-- 自动分类明显不对时（例如正片被标成番外，或特典全被标成正片），先 `get_folder_binding` 拿到视频记录 ID，再批量调用 `update_videos` 修正 `videoType`/`videoIndex`。每次最多 100 条，优先批量处理，避免逐条调用。
+- 需要直接修正视频分类或集号时，先 `get_folder_binding` 拿到视频记录 ID，再批量调用 `update_videos` 修正 `videoType`/`videoIndex`（保存后会标记为已解析，后续扫描不会覆盖）。每次最多 100 条，优先批量处理，避免逐条调用。
 - 需要核对片源时用 `inspect_video`：读取时长、分辨率、总帧数并写入 `local_media_video`；需要封面时用 `screenshot_video` 截中间帧。不要对整部作品逐集调用，只在目录判定有疑问时抽查。
 - 本地目录里的 `特典` 子目录通常整体是番外；不要把整个特典目录绑定成新作品。
 

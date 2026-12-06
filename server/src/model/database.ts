@@ -62,7 +62,7 @@ export function createDatabase(filename: string, defaultLibraryId = 'bangumi'): 
   if (filename !== ':memory:') fs.mkdirSync(path.dirname(filename), { recursive: true })
   const db: DatabaseHandle = new Database(filename)
   const version = db.pragma('user_version', { simple: true }) as number
-  if (version > 8) { db.close(); throw new Error('数据库版本高于当前程序支持的版本') }
+  if (version > 9) { db.close(); throw new Error('数据库版本高于当前程序支持的版本') }
   db.pragma('journal_mode = WAL')
   db.pragma('busy_timeout = 5000')
   db.pragma('foreign_keys = ON')
@@ -124,6 +124,11 @@ export function createDatabase(filename: string, defaultLibraryId = 'bangumi'): 
       if ((db.pragma('user_version', { simple: true }) as number) >= 8) return
       db.exec(fs.readFileSync(new URL('../../db/migrations/008_episode_danmaku.sql', import.meta.url), 'utf8'))
       db.pragma('user_version = 8')
+    }).immediate()
+    if (version < 9) db.transaction(() => {
+      if ((db.pragma('user_version', { simple: true }) as number) >= 9) return
+      db.exec(fs.readFileSync(new URL('../../db/migrations/009_video_episode_parsed.sql', import.meta.url), 'utf8'))
+      db.pragma('user_version = 9')
     }).immediate()
   } catch (error) { db.close(); throw error }
   const progressList = db.prepare(`SELECT ${PROGRESS_COLUMNS} FROM playback_progress ORDER BY at DESC LIMIT 500`)

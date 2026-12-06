@@ -99,6 +99,15 @@ test('scan searches C-site and saves episode associations without downloading co
         : `<a class="t" href="${pageUrl}">Show A</a>`)
     },
     runPiAgentWithTools: async (config, options) => {
+      const saveEpisodes = options.tools?.find((tool) => tool.name === 'save_video_episodes')
+      if (saveEpisodes) {
+        const match = /"id":\s*(\d+)/.exec(options.prompt.split('"pendingVideos"')[1] || '')
+        assert.ok(match, 'EpisodeAgent 应收到待解析视频 ID')
+        await saveEpisodes.execute('parse', {
+          videos: [{ id: Number(match[1]), videoType: 'main', videoIndex: 1 }],
+        }, options.signal)
+        return { text: '', model: config.model, stopReason: 'toolUse' }
+      }
       const search = options.tools?.find((tool) => tool.name === 'search_danmaku')
       const associate = options.tools?.find((tool) => tool.name === 'associate_danmaku_episodes')
       assert.ok(search && associate)
@@ -118,9 +127,12 @@ test('scan searches C-site and saves episode associations without downloading co
     assert.equal(started.statusCode, 202)
     const task = await waitForTask(app, started.json().taskId)
     assert.equal(task.status, 'succeeded', JSON.stringify(task.result))
+    assert.equal(task.result.episodesParsed, 1, JSON.stringify(task.result))
+    assert.equal(task.result.episodesFailed, 0)
     assert.equal(task.result.danmakuLinked, 1, JSON.stringify(task.result))
     assert.equal(task.result.danmakuFailed, 0)
     const [episode] = app.database.catalog.videos.list({ limit: 2, offset: 0, filters: { localMediaId: local.id } }).items
+    assert.equal(episode.episodeParsed, true)
     const [source] = app.database.danmaku.listByEpisode(episode.id)
     assert.equal(source.originalUrl, `${pageUrl}#1`)
     assert.equal(source.downloadedPath, null)

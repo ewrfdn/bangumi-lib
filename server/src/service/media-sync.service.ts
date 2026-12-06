@@ -4,7 +4,6 @@ import { HttpError } from '../errors.ts'
 import { VIDEO_EXTS } from '../model/media.model.ts'
 import { folderHash } from './local-media.service.ts'
 import { probe } from './ffmpeg.service.ts'
-import { classifyVideos, parseEpisodeNumber } from './video-classification.ts'
 import type { CatalogModels } from '../model/catalog.model.ts'
 import type { VideoCoverGenerator } from './video-cover.service.ts'
 import type { AppConfig, Library, LibraryId, LocalMedia, LocalMediaVideo } from '../types.ts'
@@ -12,9 +11,6 @@ import type { AppConfig, Library, LibraryId, LocalMedia, LocalMediaVideo } from 
 const SYSTEM_DIRECTORIES = new Set(['@eadir', '#recycle', '$recycle.bin', 'system volume information', 'node_modules'])
 const ignored = (name: string): boolean => name.startsWith('.') || SYSTEM_DIRECTORIES.has(name.toLowerCase())
 const cancelled = (): HttpError => new HttpError(499, '操作已取消', 'CANCELLED')
-
-/** 从文件名推断集号；推断不出时由调用方按顺序编号。 */
-export const videoIndexOf = (name: string): number | null => parseEpisodeNumber(name)
 
 /** 递归收集到的视频文件；mediaPath 相对媒体库目录。 */
 export interface VideoFile {
@@ -110,11 +106,12 @@ export function createMediaSyncService({ models, settings, localMediaService, vi
     if (!stat?.isDirectory()) throw new HttpError(404, `目录不可用：${binding.folderPath}`)
 
     const found = await collectVideos(directory, { signal })
-    const media = models.media.find({ id: binding.mediaId })
-    const classification = classifyVideos(found, { episodeCount: media?.episodeCount })
     const existing = models.videos.list({ limit: 5000, offset: 0, filters: { localMediaId: binding.id } }).items
     const byPath = new Map<string, LocalMediaVideo>(existing.map((video): [string, LocalMediaVideo] => [video.mediaPath, video]))
-    let created = 0, updated = 0, missing = 0, order = 0
+    // 新入库文件只按扫描顺序分配临时集号并标记 episodeParsed=false，正片/番外与真实集号交由 Agent 解析；
+    // 已有记录绝不覆盖 videoType/videoIndex，避免洗掉 Agent 或人工修正结果。
+    let nextProvisionalIndex = existing.reduce((max, video) => Math.max(max, Math.floor(video.videoIndex)), 0)
+    let created = 0, updated = 0, missing = 0
     const metadataFor = async (file: VideoFile, previous: LocalMediaVideo | undefined): Promise<Record<string, number | null>> => {
       const unchanged = previous && previous.mtimeMs === file.mtimeMs && previous.sizeBytes === file.sizeBytes
       const complete = previous && previous.durationMs && previous.width != null && previous.height != null && previous.frameCount != null
@@ -148,15 +145,14 @@ export function createMediaSyncService({ models, settings, localMediaService, vi
     }
 
     for (const file of found) {
-      order += 1
       const previous = byPath.get(file.mediaPath)
-      const type = classification.get(file.mediaPath) ?? { videoType: 'main' as const, videoIndex: videoIndexOf(file.title) ?? order }
       const metadata = await metadataFor(file, previous)
       const coverPath = await coverFor(file, previous)
       if (!previous) {
+        nextProvisionalIndex += 1
         models.videos.create({
           localMediaId: binding.id, mediaId: binding.mediaId, mediaPath: file.mediaPath, title: file.title,
-          videoType: type.videoType, videoIndex: type.videoIndex,
+          videoType: 'main', videoIndex: nextProvisionalIndex, episodeParsed: false,
           sizeBytes: file.sizeBytes, mtimeMs: file.mtimeMs, ...metadata,
           ...(coverPath ? { coverPath } : {}),
         })
@@ -164,8 +160,6 @@ export function createMediaSyncService({ models, settings, localMediaService, vi
         continue
       }
       const patch: Record<string, unknown> = { ...metadata }
-      if (previous.videoType !== type.videoType) patch.videoType = type.videoType
-      if (previous.videoIndex !== type.videoIndex) patch.videoIndex = type.videoIndex
       if (previous.sizeBytes !== file.sizeBytes) patch.sizeBytes = file.sizeBytes
       if (previous.mtimeMs !== file.mtimeMs) patch.mtimeMs = file.mtimeMs
       if (coverPath && coverPath !== previous.coverPath) patch.coverPath = coverPath
@@ -199,7 +193,7 @@ export function createMediaSyncService({ models, settings, localMediaService, vi
         // 记录刚存在；update 只会返回同一条记录，null 说明事务外被并发删除。
         const updated = localMediaService.update(current.id, { mediaId })
         if (!updated) throw new HttpError(404, '本地目录记录不存在')
-        for (const video of videos) models.videos.update({ id: video.id }, { mediaId: updated.mediaId })
+        for (const video of videos) models.videos.update({ id: video.id }, { mediaId: updated.mediaId, episodeParsed: false })
         return updated
       })
     }

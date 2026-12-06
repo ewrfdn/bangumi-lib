@@ -63,12 +63,13 @@ Windows 路径按所在库规则统一大小写后计算 hash；路径统一 `/`
 | `video_index` | 播放顺序，允许 12.5 等编号 |
 | `media_path` | 相对于 `local_media.folder_path` 的视频路径 |
 | `local_media_id` | 对应目录 ID |
-| `video_type` | main=正片，extra=番外；扫描时按 Bangumi `episode_count`、集号和特典目录/文件名自动归类，Agent 可用工具修正 |
+| `video_type` | main=正片，extra=番外；由 `EpisodeAgent` 结合文件名、目录、时长与影视资料解析，或人工/Agent 工具修正 |
 | `duration_ms` | 当前文件实际时长 |
 | `width / height` | 视频分辨率；扫描时由 ffprobe 写入，可空 |
 | `frame_count` | 视频总帧数；优先取 nb_frames，缺失时按时长 × 帧率估算 |
 | `size_bytes / mtime_ms` | 文件大小和修改时间，用于减少重复探测 |
 | `missing` | 是否缺失，缺失保留记录 |
+| `episode_parsed` | 集号与正片/番外类型是否已由 Agent 解析或人工确认（0/1）；未确认的视频会在扫描时交由 `EpisodeAgent` 解析 |
 | `created_at / updated_at` | 创建与更新时间 |
 
 把用户字段 `index` 规范为 `video_index`，拼写统一为 `media_path`、`local_media_id`。
