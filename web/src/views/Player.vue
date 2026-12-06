@@ -5,7 +5,27 @@ import Hls from 'hlsjs'
 import Artplayer from 'artplayer'
 import { api, codecLabel, fmtSize, fmtTime, langLabel, loadCachedEpisodeDanmaku, parseEpisode, prettyTitle, syncEpisodeDanmaku } from '../api'
 import { createDanmakuOverlay } from '../danmakuOverlay.js'
+import {
+  DANMAKU_DEFAULTS,
+  DANMAKU_LIMITS,
+  formatDanmakuFontScale,
+  formatDanmakuOpacity,
+  formatDanmakuSpeed,
+  isDefaultDanmakuSettings,
+  loadDanmakuSettings,
+  normalizeDanmakuSettings,
+  saveDanmakuSettings,
+} from '../danmakuSettings.js'
 import { getProgress, saveProgress } from '../progress'
+import {
+  clampTime,
+  computeGlobalTime,
+  computeLoadedRange,
+  formatClock,
+  localStartPosition,
+  planTranscodeSeek,
+  resolveEpisodeDuration,
+} from '../transcodeTimeline.js'
 import { useGamepad, useGamepadContext } from '../gamepad/useGamepad.js'
 import PlayerPad from '../gamepad/PlayerPad.vue'
 
@@ -33,7 +53,6 @@ let generation = 0
 let disposed = false
 let userPaused = false
 let bufferPaused = false
-let eventCleanup = () => {}
 
 const art = shallowRef(null)
 const hls = shallowRef(null)
@@ -60,12 +79,15 @@ const watchTarget = (path) => ({ name: 'watch', query: { path, library: activeLi
 const DANMAKU_PREFERENCE = 'anishare:danmaku-enabled'
 const danmakuEnabled = ref(true)
 try { danmakuEnabled.value = localStorage.getItem(DANMAKU_PREFERENCE) !== 'false' } catch {}
+const danmakuSettings = ref(loadDanmakuSettings())
 const danmakuItems = shallowRef([])
 const danmakuStatus = ref('')
 const danmakuAvailable = computed(() => Boolean(info.value?.episodeId && info.value.hasDanmaku))
 let danmakuRequest = null
 let danmakuOverlay = null
 let danmakuControl = null
+let danmakuUiSync = null
+let danmakuPopoverCleanup = () => {}
 
 function toggleDanmaku() {
   if (!danmakuAvailable.value) return
@@ -73,10 +95,28 @@ function toggleDanmaku() {
   try { localStorage.setItem(DANMAKU_PREFERENCE, String(danmakuEnabled.value)) } catch {}
 }
 
+function patchDanmakuSettings(patch) {
+  const next = saveDanmakuSettings({ ...danmakuSettings.value, ...patch })
+  danmakuSettings.value = next
+  danmakuOverlay?.setSettings(next)
+  danmakuUiSync?.()
+}
+
+function resetDanmakuSettings() {
+  patchDanmakuSettings({ ...DANMAKU_DEFAULTS })
+}
+
+function danmakuSettingsSummary() {
+  if (!danmakuEnabled.value) return '已关闭'
+  const s = danmakuSettings.value
+  return `${formatDanmakuOpacity(s.opacity)} · ${formatDanmakuFontScale(s.fontScale)} · ${formatDanmakuSpeed(s.speed)}`
+}
+
 function updateDanmaku() {
   // The HLS playlist starts at zero for every session. Its source start is
   // needed only by the overlay to compare comments with the original video.
-  danmakuOverlay?.update(danmakuItems.value, danmakuEnabled.value, hlsSession.value?.start || 0)
+  danmakuOverlay?.update(danmakuItems.value, danmakuEnabled.value, hlsSession.value?.start || 0, danmakuSettings.value)
+  danmakuUiSync?.()
   if (!danmakuControl) return
   const state = danmakuEnabled.value ? '开启' : '关闭'
   danmakuControl.setAttribute('aria-pressed', String(danmakuEnabled.value))
@@ -175,28 +215,31 @@ const dbg = () => {}
 
 // 转码流状态
 let resumeAt = 0 // 本会话期望的播放起点（源文件时间轴）
-let seekTarget = 0 // 用户点/拖进度条的目标位置
-let userSeek = false // 紧随其后的 seeking 是否来自用户
-let userSeekNote = 0 // 用户操作前的播放位置
-let seekTimer = null
+let pendingSeekGlobal = null // 转码切换/跳转期间锁定显示的目标剧集时间
+let seekDebounceTimer = null
+let seekSerial = 0
+let restartSerial = 0
+let activeRestarts = 0
 let recoverTimer = null
 let watchdogTimer = null
-let recovering = false
 let hlsInfo = null // 当前会话进度 { start, frontier, ended }
-let durationTimer = null
+let transcodeTimelineSync = null
+let transcodeTimelineCleanup = () => {}
 
-function stopHls() {
-  clearTimeout(durationTimer)
+function destroyHlsInstance() {
   clearTimeout(recoverTimer)
-  clearInterval(watchdogTimer)
-  clearTimeout(seekTimer)
-  clearTimeout(markUserSeek.t)
   if (hls.value) {
     try {
       hls.value.destroy()
     } catch {}
     hls.value = null
   }
+}
+
+function stopHls() {
+  clearInterval(watchdogTimer)
+  clearTimeout(seekDebounceTimer)
+  destroyHlsInstance()
 }
 
 /** 释放当前转码会话（真正停止 ffmpeg 进程） */
@@ -208,11 +251,20 @@ function releaseSession() {
 }
 
 function destroy() {
-  eventCleanup()
-  eventCleanup = () => {}
+  transcodeTimelineCleanup()
+  transcodeTimelineCleanup = () => {}
+  transcodeTimelineSync = null
+  danmakuPopoverCleanup()
+  danmakuPopoverCleanup = () => {}
   danmakuOverlay?.destroy()
   danmakuOverlay = null
   danmakuControl = null
+  danmakuUiSync = null
+  pendingSeekGlobal = null
+  seekSerial++
+  restartSerial++
+  activeRestarts = 0
+  hlsInfo = null
   stopHls()
   releaseSession()
   if (art.value) {
@@ -245,18 +297,18 @@ function baseOptions(extra = {}) {
   }
 }
 
-/** 进度条时长以源文件为准（m3u8 只有已转码的片段，时长不完整） */
-function fixDuration() {
-  const srcDur = Number(info.value?.duration) || 0
-  const a = art.value
-  if (!a || !srcDur) return
-  if (Math.abs((a.video.duration || 0) - srcDur) > 1) {
-    try {
-      a.duration = srcDur
-    } catch {}
-  }
-  clearTimeout(durationTimer)
-  durationTimer = setTimeout(fixDuration, 1200)
+function episodeTotalDuration(target = art.value) {
+  return resolveEpisodeDuration(info.value?.duration, target?.video?.duration)
+}
+
+function currentEpisodeTime(target = art.value) {
+  return computeGlobalTime({
+    mode: mode.value,
+    sessionStart: hlsSession.value?.start || 0,
+    videoTime: target?.video?.currentTime || 0,
+    totalDuration: episodeTotalDuration(target),
+    pendingSeek: pendingSeekGlobal,
+  })
 }
 
 /* ---------- 缓冲区工具 ---------- */
@@ -275,73 +327,285 @@ function bufferedEnd(v) {
   return end
 }
 
-/* ---------- 用户操作识别 ---------- */
+/* ---------- 转码流：固定剧集时间轴与跳转 ---------- */
 
-/** 进度条上的鼠标/触摸操作 = 用户主动跳转，同时记下点击点对应的时间 */
-function markUserSeek(ev) {
-  const a = art.value
-  const bar = ev?.currentTarget || document.querySelector('.art-progress')
-  if (bar && a) {
-    const r = bar.getBoundingClientRect()
-    const x = ev?.clientX ?? ev?.touches?.[0]?.clientX ?? r.x + r.width / 2
-    const ratio = Math.min(1, Math.max(0, (x - r.x) / Math.max(1, r.width)))
-    const dur = Number(info.value?.duration) || a.video.duration || 0
-    if (dur > 0) seekTarget = ratio * dur
-  }
-  userSeek = true
-  userSeekNote = a ? a.video.currentTime : 0
-  clearTimeout(markUserSeek.t)
-  markUserSeek.t = setTimeout(() => (userSeek = false), 400)
-}
-
-/** 程序内部的静默跳转：不要当成用户 seek */
-function silentSeek(t) {
+/**
+ * 统一跳转到剧集全局时间（秒）。
+ * - 直链模式：直接移动 `<video>.currentTime`
+ * - 转码模式：目标在当前会话已加载范围内时原地局部跳转；超出范围时从目标时间重启转码会话
+ */
+function seekToEpisodeTime(targetTime, { debounceRestartMs = 0, noticeText = '' } = {}) {
   const a = art.value
   if (!a) return
-  userSeek = false
-  clearTimeout(markUserSeek.t)
-  // 用 setSeek 让 hls.js 自己的 startPosition 跟着走，避免它把播放头拉回旧位置
-  try {
-    a.setSeek(t)
-  } catch {}
-  a.video.currentTime = t
-}
+  const total = episodeTotalDuration(a)
+  const maxSeek = total > 0 ? Math.max(0, total - 0.5) : Infinity
+  const target = Math.min(Math.max(0, Number(targetTime) || 0), maxSeek)
 
-/* ---------- 转码流：seek / 追流 ---------- */
+  if (mode.value !== 'transcode') {
+    if (a.video.readyState < 1) return
+    a.video.currentTime = target
+    currentTime.value = target
+    if (noticeText) a.notice.show = noticeText
+    return
+  }
 
-function onSeeking() {
-  if (mode.value !== 'transcode') return
-  const a = art.value
-  if (!a || !userSeek) return
-  // 程序内部的静默对齐（位置与用户操作前一致）不算用户 seek
-  if (Math.abs(a.video.currentTime - userSeekNote) > Math.max(3, Math.abs(seekTarget - userSeekNote) * 0.5) === false) return
-  dbg('seeking →', a.video.currentTime, 'target', seekTarget)
-  clearTimeout(seekTimer)
-  seekTimer = setTimeout(resolveSeek, 400)
+  const version = generation
+  const serial = ++seekSerial
+  clearTimeout(seekDebounceTimer)
+  pendingSeekGlobal = target
+  currentTime.value = target
+  transcodeTimelineSync?.()
+  if (noticeText) a.notice.show = noticeText
+
+  const plan = planTranscodeSeek({
+    targetTime: target,
+    sessionStart: hlsSession.value?.start || 0,
+    sessionEnded: Boolean(hlsInfo?.ended),
+    videoDuration: a.video.duration,
+    totalDuration: total,
+  })
+
+  if (plan.action === 'local') {
+    if (serial !== seekSerial || version !== generation || art.value !== a || disposed) return
+    pendingSeekGlobal = null
+    try {
+      a.video.currentTime = plan.localTime
+    } catch {}
+    currentTime.value = plan.globalTime
+    transcodeTimelineSync?.()
+    if (!userPaused) a.video.play().catch(() => {})
+    return
+  }
+
+  const triggerRestart = () => {
+    if (serial !== seekSerial || version !== generation || art.value !== a || disposed) return
+    void restartTranscode(plan.startAt, plan.globalTime)
+  }
+  if (debounceRestartMs > 0) {
+    seekDebounceTimer = setTimeout(triggerRestart, debounceRestartMs)
+  } else {
+    triggerRestart()
+  }
 }
 
 /**
- * 转码流跳转：
- *  - 目标在已转码范围内 → 直接静默跳转（等待转码追上）
- *  - 目标超出已转码进度 → 从目标位置新开会话
+ * 在转码模式下挂载固定剧集时长的进度条、时间显示和方向键跳转。
+ * 这样进度条始终代表完整剧集时长，而不会随 HLS EVENT 转码流不断拉长。
  */
-async function resolveSeek() {
-  const a = art.value
-  if (!a) return
-  const srcDur = Number(info.value?.duration) || 0
-  const want = Math.min(Math.max(0, seekTarget), srcDur || Infinity)
-  const infoNow = await refreshInfo()
-  if (art.value !== a || disposed) return
-  const frontier = infoNow?.frontier || 0
-  dbg('resolveSeek want', want, 'frontier', frontier, 'buffered', bufferedEnd(a.video))
-  // 目标在已转码进度之后（或回到很早以前、会话起点之前）→ 重新开会话
-  const beforeStart = infoNow && infoNow.start > 0 && want < infoNow.start - 5
-  if (want > frontier - 2 || beforeStart) {
-    restartTranscode(Math.floor(want))
-    return
+function mountFixedTranscodeTimeline(artplayer) {
+  const isTouchOnly = typeof window !== 'undefined' && window.matchMedia?.('(pointer: coarse)').matches
+  const playerRoot = artplayer.template.$player
+  const progressHost = artplayer.template.$progress
+  let barEl = null
+  let hitEl = null
+  let hoverEl = null
+  let loadedEl = null
+  let playedEl = null
+  let indicatorEl = null
+  let tipEl = null
+  let timeEl = null
+  let dragging = false
+  let dragRatio = 0
+  let activePointerId = null
+  let hovering = false
+
+  const positionTip = (px, text) => {
+    if (!tipEl || !barEl) return
+    tipEl.textContent = text
+    const barWidth = barEl.clientWidth
+    const tipWidth = tipEl.clientWidth
+    if (px <= tipWidth / 2) tipEl.style.left = '0px'
+    else if (px > barWidth - tipWidth / 2) tipEl.style.left = `${Math.max(0, barWidth - tipWidth)}px`
+    else tipEl.style.left = `${px - tipWidth / 2}px`
   }
-  silentSeek(want)
-  a.video.play().catch(() => {})
+
+  const pointerMetrics = (event) => {
+    const rect = barEl.getBoundingClientRect()
+    const width = Math.max(1, rect.width)
+    const px = Math.min(width, Math.max(0, event.clientX - rect.left))
+    const ratio = Math.min(1, Math.max(0, px / width))
+    const total = episodeTotalDuration(artplayer)
+    return { px, ratio, total, second: ratio * total }
+  }
+
+  const syncUi = () => {
+    if (art.value !== artplayer) return
+    const total = episodeTotalDuration(artplayer)
+    const displayTime = dragging ? dragRatio * total : currentEpisodeTime(artplayer)
+    const playedRatio = total > 0 ? Math.min(1, Math.max(0, displayTime / total)) : 0
+    if (!dragging) currentTime.value = displayTime
+
+    if (playedEl) playedEl.style.width = `${playedRatio * 100}%`
+    if (indicatorEl) indicatorEl.style.left = `${playedRatio * 100}%`
+
+    if (loadedEl) {
+      const loaded = computeLoadedRange({
+        mode: 'transcode',
+        sessionStart: hlsSession.value?.start || 0,
+        videoBufferedEnd: bufferedEnd(artplayer.video),
+        frontier: hlsInfo?.frontier || 0,
+        totalDuration: total,
+      })
+      loadedEl.style.left = `${loaded.startRatio * 100}%`
+      loadedEl.style.right = 'auto'
+      loadedEl.style.width = `${Math.max(0, loaded.endRatio - loaded.startRatio) * 100}%`
+    }
+
+    if (timeEl) {
+      const text = `${formatClock(displayTime)} / ${formatClock(total)}`
+      if (timeEl.textContent !== text) timeEl.textContent = text
+    }
+  }
+
+  const onBarPointerMove = (event) => {
+    if (!barEl || dragging || event.pointerType === 'touch') return
+    hovering = true
+    const { px, ratio, second } = pointerMetrics(event)
+    if (hoverEl) hoverEl.style.width = `${ratio * 100}%`
+    positionTip(px, formatClock(second))
+    playerRoot.classList.add('art-progress-hover')
+  }
+
+  const onBarPointerLeave = () => {
+    hovering = false
+    if (dragging) return
+    if (hoverEl) hoverEl.style.width = '0%'
+    playerRoot.classList.remove('art-progress-hover')
+  }
+
+  const onBarPointerDown = (event) => {
+    if (!barEl) return
+    if (event.pointerType === 'mouse' && event.button !== 0) return
+    event.preventDefault()
+    event.stopPropagation()
+    dragging = true
+    activePointerId = event.pointerId
+    try { hitEl?.setPointerCapture?.(event.pointerId) } catch {}
+    const { px, ratio, second } = pointerMetrics(event)
+    dragRatio = ratio
+    if (hoverEl) hoverEl.style.width = `${ratio * 100}%`
+    positionTip(px, formatClock(second))
+    playerRoot.classList.add('art-progress-hover')
+    syncUi()
+  }
+
+  const onDocPointerMove = (event) => {
+    if (!dragging || !barEl) return
+    if (activePointerId !== null && event.pointerId !== activePointerId) return
+    const { px, ratio, second } = pointerMetrics(event)
+    dragRatio = ratio
+    if (hoverEl) hoverEl.style.width = `${ratio * 100}%`
+    positionTip(px, formatClock(second))
+    playerRoot.classList.add('art-progress-hover')
+    syncUi()
+  }
+
+  const finishDrag = (event, commit) => {
+    if (!dragging || !barEl) return
+    if (activePointerId !== null && event.pointerId !== activePointerId) return
+    const { ratio, second } = pointerMetrics(event)
+    if (commit) dragRatio = ratio
+    dragging = false
+    const pointerId = activePointerId
+    activePointerId = null
+    try { if (pointerId !== null) hitEl?.releasePointerCapture?.(pointerId) } catch {}
+    if (!hovering || event.pointerType !== 'mouse') {
+      if (hoverEl) hoverEl.style.width = '0%'
+      playerRoot.classList.remove('art-progress-hover')
+    }
+    if (commit) seekToEpisodeTime(second)
+    else syncUi()
+  }
+
+  const onDocPointerUp = (event) => finishDrag(event, true)
+  const onDocPointerCancel = (event) => finishDrag(event, false)
+  const onBarClick = (event) => event.stopPropagation()
+
+  artplayer.controls.add({
+    name: 'progress',
+    position: 'top',
+    index: 10,
+    html: `
+      <div class="art-control-progress-inner">
+        <div class="art-progress-hover"></div>
+        <div class="art-progress-loaded"></div>
+        <div class="art-progress-played"></div>
+        <div class="art-progress-highlight"></div>
+        <div class="art-progress-indicator"></div>
+        <div class="art-progress-tip">00:00</div>
+      </div>
+    `,
+    mounted(el) {
+      barEl = el
+      hitEl = progressHost || el
+      hitEl.style.touchAction = 'none'
+      hoverEl = el.querySelector('.art-progress-hover')
+      loadedEl = el.querySelector('.art-progress-loaded')
+      playedEl = el.querySelector('.art-progress-played')
+      indicatorEl = el.querySelector('.art-progress-indicator')
+      tipEl = el.querySelector('.art-progress-tip')
+      if (indicatorEl && !artplayer.icons?.indicator) {
+        indicatorEl.style.backgroundColor = 'var(--art-theme)'
+      }
+      hitEl.addEventListener('pointerdown', onBarPointerDown)
+      hitEl.addEventListener('pointermove', onBarPointerMove)
+      hitEl.addEventListener('pointerleave', onBarPointerLeave)
+      hitEl.addEventListener('click', onBarClick)
+      document.addEventListener('pointermove', onDocPointerMove)
+      document.addEventListener('pointerup', onDocPointerUp)
+      document.addEventListener('pointercancel', onDocPointerCancel)
+    },
+  })
+
+  artplayer.controls.add({
+    name: 'time',
+    position: 'left',
+    index: 30,
+    style: isTouchOnly ? { fontSize: '12px', padding: '0 5px' } : { cursor: 'auto', padding: '0 10px' },
+    mounted(el) {
+      timeEl = el
+    },
+  })
+
+  const step = Number(Artplayer.SEEK_STEP) || 5
+  if (artplayer.hotkey?.keys) {
+    artplayer.hotkey.keys.ArrowLeft = [() => {
+      const from = currentEpisodeTime(artplayer)
+      const to = clampTime(from - step, episodeTotalDuration(artplayer))
+      if (Math.abs(to - from) < 0.05) return
+      seekToEpisodeTime(to, {
+        debounceRestartMs: 250,
+        noticeText: `快退 ${Math.max(1, Math.round(from - to))} 秒`,
+      })
+    }]
+    artplayer.hotkey.keys.ArrowRight = [() => {
+      const from = currentEpisodeTime(artplayer)
+      const total = episodeTotalDuration(artplayer)
+      const to = Math.min(from + step, total > 0 ? Math.max(0, total - 0.5) : from + step)
+      if (Math.abs(to - from) < 0.05) return
+      seekToEpisodeTime(to, {
+        debounceRestartMs: 250,
+        noticeText: `快进 ${Math.max(1, Math.round(to - from))} 秒`,
+      })
+    }]
+  }
+
+  for (const name of ['video:loadedmetadata', 'video:loadeddata', 'video:timeupdate', 'video:progress', 'video:seeked', 'video:ended', 'video:playing']) {
+    artplayer.on(name, syncUi)
+  }
+
+  transcodeTimelineSync = syncUi
+  transcodeTimelineCleanup = () => {
+    hitEl?.removeEventListener('pointerdown', onBarPointerDown)
+    hitEl?.removeEventListener('pointermove', onBarPointerMove)
+    hitEl?.removeEventListener('pointerleave', onBarPointerLeave)
+    hitEl?.removeEventListener('click', onBarClick)
+    document.removeEventListener('pointermove', onDocPointerMove)
+    document.removeEventListener('pointerup', onDocPointerUp)
+    document.removeEventListener('pointercancel', onDocPointerCancel)
+  }
+
+  syncUi()
 }
 
 async function refreshInfo() {
@@ -349,21 +613,24 @@ async function refreshInfo() {
   if (!s) return null
   try {
     const next = await api.hlsInfo(s.id)
-    if (hlsSession.value?.id === s.id) hlsInfo = next
+    if (hlsSession.value?.id === s.id) {
+      hlsInfo = next
+      transcodeTimelineSync?.()
+    }
   } catch {}
   return hlsInfo
 }
 
 /**
  * 播放转码流。
- * hls.js 会把播放头静默对齐到 startPosition 对应的分片（首片缓冲后），
- * 因此换会话时只要新建实例、把 startPosition 设为目标即可，不用自己“猜时间轴”。
+ * 后端每个转码会话的 m3u8 均从局部时间 0 开始，由 localStart 指定在当前会话内的起点偏移。
  */
-function startHls(hlsUrl, artplayer, target) {
-  stopHls()
+function startHls(hlsUrl, artplayer, localStart = 0) {
+  destroyHlsInstance()
+  hlsReady.value = false
   const video = artplayer.video
   const h = new Hls({
-    startPosition: Math.max(0, target || 0),
+    startPosition: Math.max(0, Number(localStart) || 0),
     startOnSegmentBoundary: true,
     maxBufferLength: 20,
     maxMaxBufferLength: 30,
@@ -376,16 +643,28 @@ function startHls(hlsUrl, artplayer, target) {
     fragLoadingMaxRetry: 4,
   })
   hls.value = h
-  dbg('startHls', hlsUrl, 'startPosition', target)
+  dbg('startHls', hlsUrl, 'localStart', localStart)
   h.on(Hls.Events.MANIFEST_PARSED, () => {
+    if (hls.value !== h || disposed) return
     hlsReady.value = true
-    video.play().catch(() => {})
-    fixDuration()
-    clearTimeout(durationTimer)
-    durationTimer = setTimeout(fixDuration, 1500)
+    if (!userPaused) video.play().catch(() => {})
+    void refreshInfo()
+    transcodeTimelineSync?.()
   })
-  h.on(Hls.Events.LEVEL_LOADED, () => refreshInfo())
+  h.on(Hls.Events.LEVEL_LOADED, () => {
+    if (hls.value !== h || disposed) return
+    void refreshInfo()
+  })
+  h.on(Hls.Events.FRAG_BUFFERED, () => {
+    if (hls.value !== h || disposed) return
+    if (activeRestarts === 0) {
+      if (pendingSeekGlobal !== null) pendingSeekGlobal = null
+      busy.value = ''
+    }
+    transcodeTimelineSync?.()
+  })
   h.on(Hls.Events.ERROR, (_e, data) => {
+    if (hls.value !== h || disposed) return
     dbg('hls error', data.type, data.details, 'fatal', data.fatal, 'code', data.response?.code || '')
     if (!data.fatal) return
     if (data.type === Hls.ErrorTypes.MEDIA_ERROR) {
@@ -394,7 +673,7 @@ function startHls(hlsUrl, artplayer, target) {
       clearTimeout(recoverTimer)
       recoverTimer = setTimeout(() => { if (hls.value === h && !disposed) h.startLoad() }, 1500)
     } else {
-      restartTranscode(video.currentTime || 0)
+      void restartTranscode(Math.floor(currentEpisodeTime(artplayer)))
     }
   })
   h.attachMedia(video)
@@ -402,86 +681,96 @@ function startHls(hlsUrl, artplayer, target) {
 }
 
 /**
- * 换转码会话：新实例把播放头静默跳到目标位置。
- * 目标还没转出来时（新会话刚启动），先停在该位置等首片，不自动往前跑。
+ * 换转码会话：从目标剧集位置新开 ffmpeg 转码，并在首片就绪前保持进度条停在目标时间。
  */
-async function restartTranscode(from) {
+async function restartTranscode(from, displayGlobal = from) {
   const a = art.value
   const version = generation
-  if (!a || recovering || disposed) return
+  if (!a || disposed) return
   const target = Math.max(0, Math.floor(Number(from) || 0))
-  recovering = true
-  busy.value = '正在从该位置开始转码…'
+  const displayAt = clampTime(Number(displayGlobal), episodeTotalDuration(a))
+  const myRestart = ++restartSerial
+  activeRestarts++
+  pendingSeekGlobal = displayAt
+  currentTime.value = displayAt
+  busy.value = target > 0 ? `正在从 ${fmtTime(target)} 开始转码…` : '正在从头开始转码…'
   clearTimeout(recoverTimer)
   clearInterval(watchdogTimer)
+  destroyHlsInstance()
+  hlsReady.value = false
+  bufferPaused = true
+  a.video.pause()
+  transcodeTimelineSync?.()
   dbg('restartTranscode →', target)
   try {
     const s = await api.hlsStart(props.path, target, activeLibrary.value)
-    if (art.value !== a || version !== generation || disposed) {
-      api.hlsStop(s.id)
+    if (art.value !== a || version !== generation || myRestart !== restartSerial || disposed) {
+      if (hlsSession.value?.id !== s.id) api.hlsStop(s.id)
       return
     }
-    if (hlsSession.value?.id !== s.id) releaseSession()
+    if (hlsSession.value && hlsSession.value.id !== s.id) releaseSession()
     hlsSession.value = s
     hlsInfo = { start: s.start, frontier: s.start, ended: false }
-    resumeAt = target
-    bufferPaused = true
-    a.video.pause()
-    startHls(s.m3u8, a, target)
-    startWatchdog(target)
+    resumeAt = displayAt
+    pendingSeekGlobal = displayAt
+    transcodeTimelineSync?.()
+    startHls(s.m3u8, a, localStartPosition(displayAt, s.start))
+    startWatchdog(displayAt)
   } catch (e) {
-    if (version !== generation || disposed) return
+    if (version !== generation || myRestart !== restartSerial || disposed) return
+    pendingSeekGlobal = null
     error.value = e.message
     busy.value = ''
+    transcodeTimelineSync?.()
   } finally {
-    if (version === generation) recovering = false
+    activeRestarts = Math.max(0, activeRestarts - 1)
   }
 }
 
 /**
- * 看门狗：每秒检查一次
- *  1. 新会话还没转出目标位置 → 停在目标位置等待（不播放）
- *  2. 播放头越过已转码进度（缓冲播完）→ 暂停并等待转码追上
- *  3. 长时间追不上 → 从当前位置换会话
- *  4. 一直卡住 → 重试
+ * 看门狗：每秒检查一次转码流缓冲状态，并定时刷新服务端转码进度以驱动已加载条。
  */
 function startWatchdog(target) {
   clearInterval(watchdogTimer)
   let stuck = 0
-  watchdogTimer = setInterval(async () => {
+  let ticks = 0
+  watchdogTimer = setInterval(() => {
     const a = art.value
-    if (!a) return clearInterval(watchdogTimer)
+    if (!a || disposed || mode.value !== 'transcode') return clearInterval(watchdogTimer)
+    ticks++
+    if (!hlsInfo?.ended && ticks % 2 === 0) void refreshInfo()
+    if (activeRestarts > 0) return
     const v = a.video
-    const t = v.currentTime
-    if (v.ended || (userPaused && !bufferPaused)) { busy.value = ''; return }
-    const frontier = hlsInfo?.frontier || 0
-    const ready = bufferedNear(v, t, 0.3)
-    // 1) 目标还没转出来
-    if (target > frontier + 1) {
-      busy.value = `正在从 ${fmtTime(target)} 开始转码…`
-      if (!v.paused && t > frontier - 3) { bufferPaused = true; v.pause() }
-      if (Math.abs(t - target) > 2) silentSeek(Math.min(target, frontier > 0 ? Math.max(frontier - 1, 0) : 0))
+    if (v.ended || (userPaused && !bufferPaused)) {
+      busy.value = ''
+      stuck = 0
       return
     }
-    // 2) 播放头在缓冲之外（转码还没追上）
+    const localTime = Number.isFinite(v.currentTime) ? v.currentTime : 0
+    const globalTime = currentEpisodeTime(a)
+    if (!hlsReady.value) {
+      busy.value = target > 0 ? `正在从 ${fmtTime(target)} 开始转码…` : '正在等待转码首片…'
+      return
+    }
+    const ready = bufferedNear(v, localTime, 0.3)
     if (!ready) {
-      busy.value = '正在等待转码追赶…'
-      stuck++
-      if (t < (hlsInfo?.start || 0) - 2) {
-        silentSeek(hlsInfo.start)
-        if (!userPaused) v.play().catch(() => {})
+      if (hlsInfo?.ended && Number.isFinite(v.duration) && v.duration > 0 && localTime >= v.duration - 0.5) {
+        busy.value = ''
         stuck = 0
         return
       }
-      if (bufferPaused && !userPaused && t <= frontier - 3) v.play().catch(() => {})
-      if (stuck > 8) {
-        // 追了 8 秒还没数据 → 直接从当前位置换会话
+      busy.value = '正在等待转码追赶…'
+      stuck++
+      if (!v.paused && stuck >= 2) {
+        bufferPaused = true
+        v.pause()
+      }
+      if (stuck > 10) {
         stuck = 0
-        restartTranscode(Math.floor(t))
+        void restartTranscode(Math.floor(globalTime))
       }
       return
     }
-    // 3) 正常播放
     stuck = 0
     busy.value = ''
     if (v.paused && bufferPaused && !userPaused) v.play().catch(() => {})
@@ -493,8 +782,8 @@ function startWatchdog(target) {
 function rememberProgress(options = {}) {
   const a = art.value
   if (!a || !info.value || !hasStarted.value) return
-  const time = a.video.currentTime
-  const duration = Number(info.value.duration) || (Number.isFinite(a.video.duration) ? a.video.duration : 0)
+  const time = currentEpisodeTime(a)
+  const duration = episodeTotalDuration(a)
   if (!duration || !Number.isFinite(time)) return
   saveProgress({ libraryId: activeLibrary.value, path: playKey.value, time, duration, at: Date.now(), title: title.value, hevc: Boolean(v.value?.hevc), poster: info.value.poster, seriesPath: info.value.seriesPath, seriesTitle: info.value.seriesTitle }, options).catch(() => {})
 }
@@ -540,6 +829,117 @@ function addSettings(artplayer) {
       },
     })
   }
+  if (danmakuAvailable.value) {
+    const opacitySetting = {
+      name: 'danmaku-opacity',
+      html: '不透明度',
+      tooltip: formatDanmakuOpacity(danmakuSettings.value.opacity),
+      range: [
+        Math.round(danmakuSettings.value.opacity * 100),
+        Math.round(DANMAKU_LIMITS.opacity.min * 100),
+        Math.round(DANMAKU_LIMITS.opacity.max * 100),
+        Math.round(DANMAKU_LIMITS.opacity.step * 100),
+      ],
+      onChange(item) {
+        const next = normalizeDanmakuSettings({ ...danmakuSettings.value, opacity: item.range[0] / 100 }).opacity
+        patchDanmakuSettings({ opacity: next })
+        return formatDanmakuOpacity(next)
+      },
+      onRange(item) {
+        const next = normalizeDanmakuSettings({ ...danmakuSettings.value, opacity: item.range[0] / 100 }).opacity
+        patchDanmakuSettings({ opacity: next })
+        return formatDanmakuOpacity(next)
+      },
+    }
+    const fontSetting = {
+      name: 'danmaku-font',
+      html: '字体大小',
+      tooltip: formatDanmakuFontScale(danmakuSettings.value.fontScale),
+      range: [
+        Math.round(danmakuSettings.value.fontScale * 100),
+        Math.round(DANMAKU_LIMITS.fontScale.min * 100),
+        Math.round(DANMAKU_LIMITS.fontScale.max * 100),
+        Math.round(DANMAKU_LIMITS.fontScale.step * 100),
+      ],
+      onChange(item) {
+        const next = normalizeDanmakuSettings({ ...danmakuSettings.value, fontScale: item.range[0] / 100 }).fontScale
+        patchDanmakuSettings({ fontScale: next })
+        return formatDanmakuFontScale(next)
+      },
+      onRange(item) {
+        const next = normalizeDanmakuSettings({ ...danmakuSettings.value, fontScale: item.range[0] / 100 }).fontScale
+        patchDanmakuSettings({ fontScale: next })
+        return formatDanmakuFontScale(next)
+      },
+    }
+    const speedSetting = {
+      name: 'danmaku-speed',
+      html: '滚动速度',
+      tooltip: formatDanmakuSpeed(danmakuSettings.value.speed),
+      range: [
+        danmakuSettings.value.speed,
+        DANMAKU_LIMITS.speed.min,
+        DANMAKU_LIMITS.speed.max,
+        DANMAKU_LIMITS.speed.step,
+      ],
+      onChange(item) {
+        const next = normalizeDanmakuSettings({ ...danmakuSettings.value, speed: item.range[0] }).speed
+        patchDanmakuSettings({ speed: next })
+        return formatDanmakuSpeed(next)
+      },
+      onRange(item) {
+        const next = normalizeDanmakuSettings({ ...danmakuSettings.value, speed: item.range[0] }).speed
+        patchDanmakuSettings({ speed: next })
+        return formatDanmakuSpeed(next)
+      },
+    }
+    const switchSetting = {
+      name: 'danmaku-switch',
+      html: '显示弹幕',
+      switch: danmakuEnabled.value,
+      onSwitch(item) {
+        const next = !item.switch
+        if (next !== danmakuEnabled.value) toggleDanmaku()
+        return danmakuEnabled.value
+      },
+    }
+    const resetSetting = {
+      name: 'danmaku-reset',
+      html: '恢复默认',
+      tooltip: isDefaultDanmakuSettings(danmakuSettings.value) ? '默认' : '重置',
+      onClick() {
+        resetDanmakuSettings()
+        return '默认'
+      },
+    }
+    const rootSetting = {
+      name: 'danmaku-settings',
+      html: '弹幕设置',
+      tooltip: danmakuSettingsSummary(),
+      selector: [switchSetting, opacitySetting, fontSetting, speedSetting, resetSetting],
+    }
+    artplayer.setting.add(rootSetting)
+
+    const prevSync = danmakuUiSync
+    danmakuUiSync = () => {
+      prevSync?.()
+      const current = danmakuSettings.value
+      rootSetting.tooltip = danmakuSettingsSummary()
+      if (switchSetting.switch !== danmakuEnabled.value) switchSetting.switch = danmakuEnabled.value
+      const opacityPct = Math.round(current.opacity * 100)
+      opacitySetting.tooltip = formatDanmakuOpacity(current.opacity)
+      opacitySetting.range[0] = opacityPct
+      if (opacitySetting.$range) opacitySetting.$range.value = String(opacityPct)
+      const fontPct = Math.round(current.fontScale * 100)
+      fontSetting.tooltip = formatDanmakuFontScale(current.fontScale)
+      fontSetting.range[0] = fontPct
+      if (fontSetting.$range) fontSetting.$range.value = String(fontPct)
+      speedSetting.tooltip = formatDanmakuSpeed(current.speed)
+      speedSetting.range[0] = current.speed
+      if (speedSetting.$range) speedSetting.$range.value = String(current.speed)
+      resetSetting.tooltip = isDefaultDanmakuSettings(current) ? '默认' : '重置'
+    }
+  }
   artplayer.setting.add({
     html: '播放方式',
     tooltip: mode.value === 'direct' ? '直链（浏览器原生解码）' : `实时转码 · ${info.value?.probe?.video ? codecLabel(info.value.probe.video.codec) + ' → H.264' : 'H.264'}`,
@@ -556,6 +956,136 @@ function fmtCodec() {
   return `${codecLabel(p.video.codec)} ${p.video.width}×${p.video.height} · ${codecLabel(p.audio?.[0]?.codec || '')} ${p.audio?.[0]?.channels || ''}ch`
 }
 
+function mountDanmakuPopover(artplayer) {
+  const trigger = document.createElement('button')
+  trigger.type = 'button'
+  trigger.className = 'danmaku-settings-btn'
+  trigger.setAttribute('aria-label', '弹幕设置')
+  trigger.setAttribute('aria-expanded', 'false')
+  trigger.title = '弹幕设置（不透明度 / 字号 / 速度）'
+  trigger.innerHTML = '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 7h16M4 17h16M4 12h16"/><circle cx="9" cy="7" r="2" fill="currentColor"/><circle cx="15" cy="12" r="2" fill="currentColor"/><circle cx="10" cy="17" r="2" fill="currentColor"/></svg>'
+
+  const panel = document.createElement('div')
+  panel.className = 'danmaku-popover'
+  panel.hidden = true
+  panel.setAttribute('role', 'dialog')
+  panel.setAttribute('aria-label', '弹幕设置')
+
+  const head = document.createElement('div')
+  head.className = 'danmaku-popover-head'
+  const heading = document.createElement('strong')
+  heading.textContent = '弹幕设置'
+  const resetBtn = document.createElement('button')
+  resetBtn.type = 'button'
+  resetBtn.className = 'danmaku-popover-reset'
+  resetBtn.textContent = '恢复默认'
+  resetBtn.addEventListener('click', resetDanmakuSettings)
+  head.append(heading, resetBtn)
+  panel.appendChild(head)
+
+  const makeRow = ({ label, min, max, step, onInput }) => {
+    const row = document.createElement('label')
+    row.className = 'danmaku-popover-row'
+    const meta = document.createElement('span')
+    meta.className = 'danmaku-popover-meta'
+    const name = document.createElement('span')
+    name.textContent = label
+    const value = document.createElement('span')
+    value.className = 'danmaku-popover-val'
+    meta.append(name, value)
+    const input = document.createElement('input')
+    input.type = 'range'
+    input.className = 'danmaku-popover-range'
+    input.min = String(min)
+    input.max = String(max)
+    input.step = String(step)
+    input.addEventListener('input', () => onInput(input.valueAsNumber))
+    row.append(meta, input)
+    panel.appendChild(row)
+    return { input, value }
+  }
+
+  const opacityRow = makeRow({
+    label: '不透明度',
+    min: Math.round(DANMAKU_LIMITS.opacity.min * 100),
+    max: Math.round(DANMAKU_LIMITS.opacity.max * 100),
+    step: Math.round(DANMAKU_LIMITS.opacity.step * 100),
+    onInput: (val) => patchDanmakuSettings({ opacity: val / 100 }),
+  })
+  const fontRow = makeRow({
+    label: '字体大小',
+    min: Math.round(DANMAKU_LIMITS.fontScale.min * 100),
+    max: Math.round(DANMAKU_LIMITS.fontScale.max * 100),
+    step: Math.round(DANMAKU_LIMITS.fontScale.step * 100),
+    onInput: (val) => patchDanmakuSettings({ fontScale: val / 100 }),
+  })
+  const speedRow = makeRow({
+    label: '滚动速度',
+    min: DANMAKU_LIMITS.speed.min,
+    max: DANMAKU_LIMITS.speed.max,
+    step: DANMAKU_LIMITS.speed.step,
+    onInput: (val) => patchDanmakuSettings({ speed: val }),
+  })
+
+  const syncPopover = () => {
+    const s = danmakuSettings.value
+    opacityRow.input.value = String(Math.round(s.opacity * 100))
+    opacityRow.value.textContent = formatDanmakuOpacity(s.opacity)
+    fontRow.input.value = String(Math.round(s.fontScale * 100))
+    fontRow.value.textContent = formatDanmakuFontScale(s.fontScale)
+    speedRow.input.value = String(s.speed)
+    speedRow.value.textContent = formatDanmakuSpeed(s.speed)
+    resetBtn.disabled = isDefaultDanmakuSettings(s)
+  }
+
+  let open = false
+  const setOpen = (next) => {
+    open = Boolean(next)
+    panel.hidden = !open
+    trigger.setAttribute('aria-expanded', String(open))
+    if (open) syncPopover()
+  }
+
+  const stopBubble = (event) => event.stopPropagation()
+  for (const name of ['click', 'mousedown', 'pointerdown', 'touchstart', 'dblclick']) {
+    panel.addEventListener(name, stopBubble)
+  }
+  trigger.addEventListener('click', (event) => {
+    event.stopPropagation()
+    setOpen(!open)
+  })
+
+  const onOutside = (event) => {
+    if (!open) return
+    if (panel.contains(event.target) || trigger.contains(event.target)) return
+    setOpen(false)
+  }
+  const onKeyDown = (event) => {
+    if (open && event.key === 'Escape') {
+      event.stopPropagation()
+      setOpen(false)
+    }
+  }
+  document.addEventListener('pointerdown', onOutside, true)
+  document.addEventListener('keydown', onKeyDown, true)
+
+  artplayer.controls.add({ name: 'danmaku-settings', position: 'right', index: 11, html: trigger })
+  artplayer.template.$player.appendChild(panel)
+  syncPopover()
+
+  const prevSync = danmakuUiSync
+  danmakuUiSync = () => {
+    prevSync?.()
+    syncPopover()
+  }
+
+  danmakuPopoverCleanup = () => {
+    document.removeEventListener('pointerdown', onOutside, true)
+    document.removeEventListener('keydown', onKeyDown, true)
+    panel.remove()
+  }
+}
+
 function bindEvents(artplayer) {
   if (danmakuAvailable.value) {
     const button = document.createElement('button')
@@ -564,42 +1094,25 @@ function bindEvents(artplayer) {
     button.textContent = '弹幕'
     button.addEventListener('click', toggleDanmaku)
     artplayer.controls.add({ name: 'danmaku', position: 'right', index: 10, html: button })
+    mountDanmakuPopover(artplayer)
     artplayer.hotkey.add('KeyD', (event) => {
       if (!event.repeat && !gamepad.overlay) toggleDanmaku()
     })
     danmakuControl = button
-    danmakuOverlay = createDanmakuOverlay(artplayer.template.$danmuku, artplayer.video)
+    danmakuOverlay = createDanmakuOverlay(artplayer.template.$danmuku, artplayer.video, danmakuSettings.value)
     updateDanmaku()
   }
-  // 进度条上的鼠标/触摸操作 = 用户主动跳转（每个播放器只注册一次）
-  const bar = artplayer.controls?.progress?.$progress || artplayer.template?.$progress || document.querySelector('.art-progress')
-  if (bar) {
-    bar.addEventListener('mousedown', markUserSeek, true)
-    bar.addEventListener('click', markUserSeek, true)
-    bar.addEventListener('touchstart', markUserSeek, { capture: true, passive: true })
-  }
-  const keySeek = (event) => {
-    if (!['ArrowLeft', 'ArrowRight'].includes(event.key) || /INPUT|TEXTAREA|SELECT/.test(event.target?.tagName)) return
-    userSeek = true
-    userSeekNote = artplayer.video.currentTime
-    seekTarget = userSeekNote + (event.key === 'ArrowRight' ? 5 : -5)
-    clearTimeout(markUserSeek.t)
-    markUserSeek.t = setTimeout(() => (userSeek = false), 600)
-  }
-  document.addEventListener('keydown', keySeek, true)
-  artplayer.video.addEventListener('seeking', onSeeking)
-  eventCleanup = () => {
-    bar?.removeEventListener('mousedown', markUserSeek, true)
-    bar?.removeEventListener('click', markUserSeek, true)
-    bar?.removeEventListener('touchstart', markUserSeek, true)
-    document.removeEventListener('keydown', keySeek, true)
-    artplayer.video.removeEventListener('seeking', onSeeking)
-  }
   artplayer.on('video:loadedmetadata', () => {
-    // 直链续播（转码流由 hls.js 的 startPosition 负责）
+    // 直链续播（转码流由会话起点 + localStart 负责）
     if (mode.value === 'direct' && resumeAt > 1 && artplayer.video.currentTime < 0.5) {
       artplayer.video.currentTime = resumeAt
       artplayer.notice.show = `已从 ${fmtTime(resumeAt)} 继续播放`
+    }
+  })
+  artplayer.on('video:loadeddata', () => {
+    if (mode.value === 'transcode' && hlsReady.value && activeRestarts === 0 && pendingSeekGlobal !== null) {
+      pendingSeekGlobal = null
+      transcodeTimelineSync?.()
     }
   })
   artplayer.on('video:playing', () => {
@@ -608,16 +1121,20 @@ function bindEvents(artplayer) {
     playing.value = true
     userPaused = false
     bufferPaused = false
+    if (mode.value === 'transcode' && hlsReady.value && activeRestarts === 0 && pendingSeekGlobal !== null) {
+      pendingSeekGlobal = null
+      transcodeTimelineSync?.()
+    }
   })
   artplayer.on('video:pause', () => {
     playing.value = false
-    if (!bufferPaused && !recovering) userPaused = true
+    if (!bufferPaused && activeRestarts === 0) userPaused = true
     rememberProgress()
   })
   artplayer.on('video:timeupdate', () => {
     const a = art.value
     if (!a) return
-    currentTime.value = a.video.currentTime
+    currentTime.value = currentEpisodeTime(a)
     if (Date.now() - lastSaved >= 5000) {
       lastSaved = Date.now()
       rememberProgress()
@@ -655,31 +1172,29 @@ function padTogglePlay() {
   else target.pause()
 }
 
-/** 手柄快进/快退：走与进度条拖动相同的用户 seek 通道，兼容转码流换会话 */
+/** 手柄快进/快退：走统一的剧集时间轴跳转通道，兼容转码流换会话 */
 function padSeek(delta) {
   const target = art.value
   if (!target || !info.value) {
     if (info.value) notice.value = '视频还在准备中，请稍候…'
     return
   }
-  // 媒体尚未就绪时不要 seek：转码会话启动期间连续 seek 会反复重建会话
-  const readyToSeek = mode.value === 'direct' ? target.video.readyState >= 1 : (hlsReady.value && target.video.readyState >= 1)
+  const readyToSeek = mode.value === 'direct'
+    ? target.video.readyState >= 1
+    : (episodeTotalDuration(target) > 0 || (hlsReady.value && target.video.readyState >= 1))
   if (!readyToSeek) {
     notice.value = '视频还在准备中，请稍候…'
     return
   }
-  const duration = Number(info.value.duration) || (Number.isFinite(target.video.duration) ? target.video.duration : 0)
-  const from = target.video.currentTime
-  const to = Math.max(0, Math.min(from + delta, duration > 0 ? duration - 1 : from + delta))
+  const duration = episodeTotalDuration(target)
+  const from = currentEpisodeTime(target)
+  const to = Math.max(0, Math.min(from + delta, duration > 0 ? Math.max(0, duration - 1) : from + delta))
   if (Math.abs(to - from) < 0.05) return
   notice.value = ''
-  userSeek = true
-  userSeekNote = from
-  seekTarget = to
-  clearTimeout(markUserSeek.t)
-  markUserSeek.t = setTimeout(() => (userSeek = false), 800)
-  try { target.seek = to } catch { target.video.currentTime = to }
-  target.notice.show = `${delta > 0 ? '快进' : '快退'} ${Math.abs(Math.round(to - from))} 秒`
+  seekToEpisodeTime(to, {
+    debounceRestartMs: 250,
+    noticeText: `${delta > 0 ? '快进' : '快退'} ${Math.abs(Math.round(to - from))} 秒`,
+  })
 }
 
 function padNudgeVolume(delta) {
@@ -900,29 +1415,37 @@ async function setupDirect(startAt) {
 
 async function setupTranscode(startAt, version = generation) {
   mode.value = 'transcode'
-  resumeAt = startAt || 0
+  resumeAt = Math.max(0, Number(startAt) || 0)
   loading.value = true
   statusText.value = '正在启动转码…'
-  const session = await api.hlsStart(props.path, resumeAt, activeLibrary.value)
+  const session = await api.hlsStart(props.path, Math.floor(resumeAt), activeLibrary.value)
   if (version !== generation || disposed) { api.hlsStop(session.id); return }
   hlsSession.value = session
-  hlsInfo = { start: resumeAt, frontier: resumeAt, ended: false }
+  hlsInfo = { start: session.start, frontier: session.start, ended: false }
+  pendingSeekGlobal = resumeAt > 0 ? resumeAt : null
+  currentTime.value = resumeAt
+  const fixedTimeline = Number(info.value?.duration) > 0
   const a = new Artplayer(
     baseOptions({
       url: session.m3u8,
       type: 'm3u8',
+      // 有完整剧集时长时禁用 ArtPlayer 绑定到 video.duration 的默认进度条与时间，
+      // 改为挂载固定剧集长度的自定义进度条与时间控件
+      isLive: fixedTimeline,
       customType: {
-        m3u8: (video, url, artplayer) => startHls(url, artplayer, resumeAt),
+        m3u8: (video, url, artplayer) => {
+          if (art.value !== artplayer || version !== generation || disposed || hlsSession.value?.id !== session.id) return
+          startHls(url, artplayer, localStartPosition(resumeAt, session.start))
+        },
       },
-      // 转码流用源文件时长做进度条；不接受直播模式
-      duration: info.value?.duration || 0,
-      live: false,
     }),
   )
   art.value = a
   syncPadState(a)
+  if (fixedTimeline) mountFixedTranscodeTimeline(a)
   addSettings(a)
   bindEvents(a)
+  busy.value = resumeAt > 0 ? `正在从 ${fmtTime(resumeAt)} 开始转码…` : '正在等待转码首片…'
   loading.value = false
   startWatchdog(resumeAt)
 }
@@ -949,7 +1472,6 @@ async function load() {
   hasStarted.value = false
   userPaused = false
   bufferPaused = false
-  recovering = false
   currentTime.value = 0
   info.value = null
   hlsReady.value = false
@@ -1101,6 +1623,7 @@ function back() {
       :playing="playing"
       :danmaku-enabled="danmakuEnabled"
       :danmaku-available="danmakuAvailable"
+      :danmaku-settings="danmakuSettings"
       :has-prev="Boolean(prevEp)"
       :has-next="Boolean(nextEp)"
       :links="padLinks"
@@ -1114,6 +1637,8 @@ function back() {
       @set-volume="padSetVolume"
       @toggle-fullscreen="padToggleFullscreen"
       @toggle-danmaku="toggleDanmaku"
+      @update-danmaku-settings="patchDanmakuSettings"
+      @reset-danmaku-settings="resetDanmakuSettings"
     />
   </div>
 </template>
@@ -1226,11 +1751,25 @@ button:focus-visible, a:focus-visible, summary:focus-visible { outline: 2px soli
 .player-page .art-video-player .art-setting-panel { background: #141417f5; backdrop-filter: blur(16px); border-radius: 8px; border: 1px solid #ffffff14; color: #dedee5; }
 .player-page .art-video-player .art-setting-panel .art-setting-item:hover { background: #a78bfa0b; }
 .player-page .art-video-player .art-subtitle { bottom: 64px; text-shadow: 0 2px 4px #000, 0 0 3px #000; }
-.player-page .danmaku-toggle { border: 1px solid #ffffff35; border-radius: 4px; background: #0b0b10b0; color: #dddde5; font-family: inherit; font-size: 12px; font-weight: 600; line-height: 1; margin: 0 7px; padding: 5px 7px; }
+.player-page .danmaku-toggle { border: 1px solid #ffffff35; border-radius: 4px; background: #0b0b10b0; color: #dddde5; font-family: inherit; font-size: 12px; font-weight: 600; line-height: 1; margin: 0 3px 0 7px; padding: 5px 7px; }
 .player-page .danmaku-toggle[aria-pressed="true"] { border-color: #a78bfa85; color: #e2d3ff; background: #503a7566; }
 .player-page .danmaku-toggle:hover:not(:disabled), .player-page .danmaku-toggle:focus-visible { border-color: #c4b5fd; }
+.player-page .danmaku-settings-btn { display: inline-flex; align-items: center; justify-content: center; border: 1px solid #ffffff28; border-radius: 4px; background: #0b0b10b0; color: #cfcfe0; margin: 0 7px 0 2px; padding: 4px 5px; line-height: 1; cursor: pointer; }
+.player-page .danmaku-settings-btn[aria-expanded="true"] { border-color: #a78bfa95; color: #e9dfff; background: #503a7580; }
+.player-page .danmaku-settings-btn:hover, .player-page .danmaku-settings-btn:focus-visible { border-color: #c4b5fd; color: #fff; }
+.player-page .danmaku-popover { position: absolute; right: 16px; bottom: 56px; z-index: 75; width: 248px; padding: 13px 14px 12px; border-radius: 9px; border: 1px solid #ffffff1a; background: #141418f2; backdrop-filter: blur(16px); color: #e4e4ec; box-shadow: 0 12px 32px #00000080; display: flex; flex-direction: column; gap: 11px; text-align: left; }
+.player-page .danmaku-popover[hidden] { display: none; }
+.player-page .danmaku-popover-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding-bottom: 6px; border-bottom: 1px solid #ffffff10; }
+.player-page .danmaku-popover-head strong { font-size: 12px; font-weight: 600; color: #ededf5; }
+.player-page .danmaku-popover-reset { border: 0; background: none; padding: 2px 4px; font-family: inherit; font-size: 11px; color: #b9a4f8; cursor: pointer; border-radius: 4px; }
+.player-page .danmaku-popover-reset:hover:not(:disabled) { color: #e2d3ff; background: #a78bfa1a; }
+.player-page .danmaku-popover-reset:disabled { opacity: 0.38; cursor: default; }
+.player-page .danmaku-popover-row { display: flex; flex-direction: column; gap: 5px; }
+.player-page .danmaku-popover-meta { display: flex; align-items: center; justify-content: space-between; font-size: 11px; color: #c4c4d0; }
+.player-page .danmaku-popover-val { font-family: ui-monospace, Consolas, monospace; font-size: 11px; color: #d6c8ff; }
+.player-page .danmaku-popover-range { width: 100%; height: 4px; margin: 2px 0; accent-color: var(--accent, #a78bfa); cursor: pointer; }
 .player-page .art-video-player .art-notice { background: #141417ee; border: 1px solid #ffffff14; border-radius: 5px; font-size: 12px; color: #c9c9d2; }
 .player-page .art-video-player .art-mask-show .art-state { border-radius: 50%; }
 .player-page .art-video-player .art-info { border-radius: 7px; background: #101013f0; }
-@media (max-width: 540px) { .player-page .art-video-player .art-bottom { padding: 0 8px 2px; } .player-page .art-video-player .art-subtitle { font-size: 18px !important; bottom: 48px; } }
+@media (max-width: 540px) { .player-page .art-video-player .art-bottom { padding: 0 8px 2px; } .player-page .art-video-player .art-subtitle { font-size: 18px !important; bottom: 48px; } .player-page .danmaku-popover { right: 8px; bottom: 48px; width: min(236px, calc(100% - 16px)); } }
 </style>

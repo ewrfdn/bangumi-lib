@@ -10,6 +10,15 @@
  */
 import { computed, nextTick, ref, watch } from 'vue'
 import { useGamepadContext } from './useGamepad.js'
+import {
+  DANMAKU_DEFAULTS,
+  DANMAKU_LIMITS,
+  formatDanmakuFontScale,
+  formatDanmakuOpacity,
+  formatDanmakuSpeed,
+  isDefaultDanmakuSettings,
+  normalizeDanmakuSettings,
+} from '../danmakuSettings.js'
 
 const props = defineProps({
   title: { type: String, default: '' },
@@ -22,6 +31,7 @@ const props = defineProps({
   playing: { type: Boolean, default: false },
   danmakuEnabled: { type: Boolean, default: false },
   danmakuAvailable: { type: Boolean, default: false },
+  danmakuSettings: { type: Object, default: () => ({ ...DANMAKU_DEFAULTS }) },
   hasPrev: { type: Boolean, default: false },
   hasNext: { type: Boolean, default: false },
   links: { type: Array, default: () => [] }, // [{ label, to }]
@@ -38,6 +48,8 @@ const emit = defineEmits([
   'set-volume',
   'toggle-fullscreen',
   'toggle-danmaku',
+  'update-danmaku-settings',
+  'reset-danmaku-settings',
 ])
 
 const TABS = [
@@ -162,6 +174,26 @@ function nudgeVolume(step) {
   const next = Math.min(1, Math.max(0, Math.round((current + step) * 100) / 100))
   if (Math.abs(next - current) < 0.001) return
   emit('set-volume', next)
+}
+
+/* ---------------- 弹幕样式与速度 ---------------- */
+
+const dmSettings = computed(() => normalizeDanmakuSettings(props.danmakuSettings))
+const dmOpacityText = computed(() => formatDanmakuOpacity(dmSettings.value.opacity))
+const dmFontText = computed(() => formatDanmakuFontScale(dmSettings.value.fontScale))
+const dmSpeedText = computed(() => formatDanmakuSpeed(dmSettings.value.speed))
+const dmIsDefault = computed(() => isDefaultDanmakuSettings(dmSettings.value))
+
+const pctBar = (value, { min, max }) => `${Math.round(((value - min) / (max - min)) * 100)}%`
+const dmOpacityBar = computed(() => pctBar(dmSettings.value.opacity, DANMAKU_LIMITS.opacity))
+const dmFontBar = computed(() => pctBar(dmSettings.value.fontScale, DANMAKU_LIMITS.fontScale))
+const dmSpeedBar = computed(() => pctBar(dmSettings.value.speed, DANMAKU_LIMITS.speed))
+
+function nudgeDanmaku(key, delta) {
+  const current = dmSettings.value[key]
+  const next = normalizeDanmakuSettings({ ...dmSettings.value, [key]: current + delta })[key]
+  if (Math.abs(next - current) < 0.001) return
+  emit('update-danmaku-settings', { [key]: next })
 }
 
 /* ---------------- 页面 ---------------- */
@@ -334,6 +366,59 @@ function pickLink() {
                 <button v-if="danmakuAvailable" type="button" class="pad-action" :aria-pressed="danmakuEnabled" @click="emit('toggle-danmaku')">
                   弹幕 · {{ danmakuEnabled ? '开启' : '关闭' }}
                 </button>
+                <button v-if="danmakuAvailable" type="button" class="pad-action" :disabled="dmIsDefault" @click="emit('reset-danmaku-settings')">
+                  重置弹幕
+                </button>
+              </div>
+            </div>
+
+            <div v-if="danmakuAvailable" class="pad-danmaku-grid">
+              <div class="pad-group">
+                <div class="pad-group-head">
+                  <span class="pad-group-title">弹幕不透明度</span>
+                  <span class="pad-value">{{ dmOpacityText }}</span>
+                </div>
+                <div class="pad-stepper">
+                  <button type="button" class="pad-action" :disabled="dmSettings.opacity <= DANMAKU_LIMITS.opacity.min + 0.001" @click="nudgeDanmaku('opacity', -0.1)">
+                    <span class="pad-sign" aria-hidden="true">−</span>更透
+                  </button>
+                  <span class="pad-meter" aria-hidden="true"><i :style="{ width: dmOpacityBar }" /></span>
+                  <button type="button" class="pad-action" :disabled="dmSettings.opacity >= DANMAKU_LIMITS.opacity.max - 0.001" @click="nudgeDanmaku('opacity', 0.1)">
+                    更实<span class="pad-sign" aria-hidden="true">+</span>
+                  </button>
+                </div>
+              </div>
+
+              <div class="pad-group">
+                <div class="pad-group-head">
+                  <span class="pad-group-title">弹幕字号</span>
+                  <span class="pad-value">{{ dmFontText }}</span>
+                </div>
+                <div class="pad-stepper">
+                  <button type="button" class="pad-action" :disabled="dmSettings.fontScale <= DANMAKU_LIMITS.fontScale.min + 0.001" @click="nudgeDanmaku('fontScale', -DANMAKU_LIMITS.fontScale.step)">
+                    <span class="pad-sign" aria-hidden="true">−</span>小
+                  </button>
+                  <span class="pad-meter" aria-hidden="true"><i :style="{ width: dmFontBar }" /></span>
+                  <button type="button" class="pad-action" :disabled="dmSettings.fontScale >= DANMAKU_LIMITS.fontScale.max - 0.001" @click="nudgeDanmaku('fontScale', DANMAKU_LIMITS.fontScale.step)">
+                    大<span class="pad-sign" aria-hidden="true">+</span>
+                  </button>
+                </div>
+              </div>
+
+              <div class="pad-group">
+                <div class="pad-group-head">
+                  <span class="pad-group-title">弹幕滚动速度</span>
+                  <span class="pad-value">{{ dmSpeedText }}</span>
+                </div>
+                <div class="pad-stepper">
+                  <button type="button" class="pad-action" :disabled="dmSettings.speed <= DANMAKU_LIMITS.speed.min + 0.001" @click="nudgeDanmaku('speed', -DANMAKU_LIMITS.speed.step)">
+                    <span class="pad-sign" aria-hidden="true">−</span>慢
+                  </button>
+                  <span class="pad-meter" aria-hidden="true"><i :style="{ width: dmSpeedBar }" /></span>
+                  <button type="button" class="pad-action" :disabled="dmSettings.speed >= DANMAKU_LIMITS.speed.max - 0.001" @click="nudgeDanmaku('speed', DANMAKU_LIMITS.speed.step)">
+                    快<span class="pad-sign" aria-hidden="true">+</span>
+                  </button>
+                </div>
               </div>
             </div>
 
@@ -830,6 +915,12 @@ function pickLink() {
   border-radius: inherit;
   background: linear-gradient(90deg, #7c5fd3, #c4b5fd);
   transition: width 0.15s ease;
+}
+
+.pad-danmaku-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 14px 16px;
 }
 
 .pad-hint {
